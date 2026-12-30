@@ -1,0 +1,5 @@
+#!/bin/bash
+set -euo pipefail
+tools=$(cd "$(dirname "$0")" && pwd)
+bash "$tools/manet-var53c37z2-prepare.sh" "$1"
+cp "$tools/manet-var53c37z3-shadow.h" "$1/"

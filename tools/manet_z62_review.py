@@ -1,0 +1,175 @@
+"""Read the one retained transcript. Never count snapshots as panel frames."""
+from pathlib import Path
+import json,re
+from manet_z20e_compare import inspect,DIST,primary,live_transcript
+
+def counters(text,key):
+    lines=re.findall(re.escape(key)+r'([a-zA-Z0-9_]+=+[0-9]+(?: [a-zA-Z0-9_]+=[0-9]+)*)',text)
+    if len(lines)!=1:return None
+    return {k:int(v) for k,v in re.findall(r'([a-zA-Z0-9_]+)=(\d+)',lines[0])}
+
+def verify_target(stats):
+    # Keep the original swap-boundary verdict intact. A driver write
+    # interval does not establish a CA frame or a multi-plane swap.
+    q=stats['lookups']
+    k,u,t,img,clip=(stats[key] for key in ('submitted','sent','begins','image_calls','seen'))
+    if not all((q,k,u,t,img,clip)):
+        return {'verified':False,'reason':'missing counters'}
+    jobs=stats.get('two_row',dict(count=0,area=0))
+    if img['image_jobs'] or clip['sent']!=jobs['count'] or img['packed_rows']%128:
+        return {'verified':False,'reason':'unattributed jobs'}
+    packed=img['packed_rows']//128
+    live=stats.get('mixed') or dict(ok=0,attempt=0,area=0,used=0,applied=0,reject=0)
+    plane=stats.get('trials') or dict(ok=0,jobs=0,whole=0,equal=0,pixels=0)
+    checks={
+        'plane':plane['whole']<=plane['ok']==plane['jobs']<=2 and plane['equal']<=plane['ok']
+                and plane['pixels']>=plane['whole']*828*1792,
+        'live':live['applied']+live['reject']==live['ok']==live['attempt']<=(48 if stats.get('direct47') else 6)
+               and 32*live['applied']<=live['used']<=828*live['applied']
+               and live['used']<=live['area']<=828*live['ok'],
+        'kernel': k['submitted']==k['done']==u['sent']==u['ok']==u['audit']
+                  and not (k['timeout'] or u['bad'] or u['failed']),
+        'counts': packed+jobs['count']+live['ok']+t['audited']+q['ready']+plane['ok']==u['sent']
+                  and q['whole']<=q['ready']==q['jobs'] and t['sent']==t['audited'],
+        'target': q['multi']<=q['direct']<=q['bound']<=q['lookups'] and
+                  q['hits']<=q['bound'] and q['hits']<=q['pixels']<=828*q['hits']
+                  and (not q['hits'] or q['ready']>0),
+    }
+    area=u['pixels']-jobs['area']-packed*32768-t['pixels']-live['area']-(stats['rect52']['area'] if stats.get('rect52') else plane['ok']*828*1792)
+    checks['area']=k['pixels']==u['pixels'] and (
+        q['whole']*828*1792+(q['ready']-q['whole'])*1024<=area<=q['ready']*828*1792)
+    if stats.get('sparse'):
+        checks['selected_area']=stats['sparse']['area']==area
+    return dict(verified=all(checks.values()),checks=checks,packed=packed,target_pixels=area)
+
+def review(ver):
+    interval=236 if ver in ('z45','z46','z47','z48','z49','z50','z51','z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62') else 301
+    path=DIST/f'xnu-var53c37{ver}-auto-startup-ram2c-container-t{interval}.log'
+    data=inspect(path)
+    text=primary(live_transcript(path.read_bytes().decode('utf8','replace'))[0])
+    if ver in ('z47','z49','z50','z51','z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62') and data.get('timing',{}).get('reason')=='unchecked swaps':
+        from manet_z20e_compare import measure
+        from manet_z20_timing import interval_rows
+        trace=[]
+        measure(text,trace=trace)
+        unknown=[(r['f'],s['p']) for r,s in trace if r['m'] not in (1,2)]
+        if len(unknown)==1 and unknown[0][1]==2 and trace[0][0]['f']==unknown[0][0]:
+            data['phase8_diagnostic']={'verified':False,'unchecked':unknown,
+                                       'phase':interval_rows(text,trace)['phases'][8]}
+    stats={}
+    for prefix,key in [('manet-z40: ','installed'),('manet-z40: ','intervals'),('manet-z39: ','sources'),('manet-z38: ','zero'),('manet-z38: ','proj'),('manet-z36: ','mixed'),('manet-z36: ','found'),('manet-z34: ','flush'),('manet-z33: ','sparse'),('manet-z32: ','lookups'),('manet-z31: ','query'),('manet-z31: ','sid'),('manet-c30: CA23 k ','submitted'),('manet-z30: ','rows'),('manet-z29clip: ','seen'),('manet-z28: ','fg'),('manet-z28: ','anchored'),('manet-z26: ','begin'),('manet-z26: ','blends'),('manet-z26: bucket ','samples'),
+                       ('manet-ca24: ','begins'),('manet-ca23: ','sent'),('manet-ca23: ','image_calls')]:
+        entries=[line for line in text.splitlines() if prefix+key+'=' in line]
+        stats[key]=counters(entries[0],prefix) if len(entries)==1 else None
+    if ver in ('z37','z38','z39','z40','z41','z42','z43','z44','z45','z46','z47','z48','z49','z50','z51','z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62'):
+        for key in ('seen','matched'):
+            lines=[line for line in text.splitlines() if 'manet-z37: '+key+'=' in line]
+            stats['trace_'+key]=counters(lines[0],'manet-z37: ') if len(lines)==1 else None
+    lines=[line for line in text.splitlines() if 'manet-z41: trials=' in line]
+    if len(lines)==1:stats['trials']=counters(lines[0],'manet-z41: ')
+    if 'manet-z42: surface=' in text:
+        drops=counters(text,'manet-z42: ')
+        stats['guards']=drops
+        if drops and stats.get('trials'):
+            trial=stats['trials']
+            stats['guard_balance']=(
+                sum(drops[k] for k in 'surface source stride address rowMismatch dimensions format capacity'.split())+trial['valid']==trial['geometry']
+                and sum(drops[k] for k in 'group window pending touch target alias budget result'.split())==trial['skipped'])
+    if 'manet-z44: s0=' in text:
+        stats['samplers']=counters(text,'manet-z44: ')
+    if 'manet-z46: tables=' in text:stats['nearest']=counters(text,'manet-z46: ')
+    if 'manet-z47: plain=' in text:stats['direct47']=counters(text,'manet-z47: ')
+    if 'manet-z48: saved=' in text:stats['spans48']=counters(text,'manet-z48: ')
+    if 'manet-z49: first=' in text:stats['chain49']=counters(text,'manet-z49: ')
+    if 'manet-z50: published=' in text:
+        scope=stats['scope50']=counters(text,'manet-z50: ')
+        if scope and stats.get('spans48') and stats.get('chain49'):
+            stats['scope_balance']=(
+                scope['desktop']<=scope['blocks']<=scope['published']
+                and scope['remote']<=scope['attributed']<=stats['spans48']['hits']
+                and scope['direct']+scope['temp']<=scope['attributed']
+                and 96*scope['direct']<=scope['pixels']<=(256 if 'manet-z51: rows=' in text else 255)*scope['direct']
+                and scope['attributed']-scope['temp']==stats['chain49']['tasks'])
+    if ver in ('z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62'):stats['rect52']=counters(text,'manet-z52: ')
+    if ver in ('z53','z54','z55','z56','z57','z58','z59','z60','z61','z62'):
+        for key,field in [('operands','multi='),('operand_calls','multiCalls=')]:
+            lines=[line for line in text.splitlines() if 'manet-z53: '+field in line]
+            if len(lines)==1:stats[key]=counters(lines[0],'manet-z53: ')
+    if 'manet-z55: opened=' in text:
+        from manet_z55_timing import correlate
+        data['timeline55']=correlate(text,stats['sent'],data['timing'])
+    if ver in ('z56','z57','z58','z59','z60','z61','z62'):
+        from manet_z56_clock import windows
+        data['clock56']=windows(text,data['timing'])
+    if ver=='z57':
+        records=[]
+        for key in ['candidates=', 'desktop=0 ', 'desktop=1 ']:
+            lines=[line for line in text.splitlines() if 'manet-z57: '+key in line]
+            if len(lines)!=1:raise ValueError('missing or duplicate z57 '+key)
+            records.append(counters(lines[0],'manet-z57: '))
+        sampler,off,desktop=records
+        stats['sample57']=sampler
+        stats['workers57']=[off,desktop]
+        stats['balance57']=(not sampler['bad'] and
+            32*sampler['rows']<=sampler['pixels']<=828*sampler['rows'] and
+            (not sampler['rows'] or sampler['checked']>=32) and
+            all(b['elapsed']==b['lead']+b['body']+b['tail'] and
+                max(b['slow'],b['observed'])<=b['calls'] for b in [off,desktop]))
+    if ver in ('z58','z59','z60','z61','z62'):
+        from manet_z58_cost import profile
+        stats['cost58']=profile(text)
+    if ver in ('z59','z60','z61','z62'):
+        for name,tag in [('matrix59','trials'),('chain59','sampled')]:
+            records=[line for line in text.splitlines() if 'manet-z59: '+tag+'=' in line]
+            if len(records)!=1:raise ValueError('missing or duplicate '+tag)
+            stats[name]=counters(records[0],'manet-z59: ')
+        a,b=stats['matrix59'],stats['chain59']
+        stats['balanced59']=(a['bad']==0 and a['hits']+a['audits']<=a['trials'] and
+            96*a['hits']<=a['pixels']<=256*a['hits'] and b['argb']+b['mask']+b['half']==b['full']
+            and b['full']<=b['pair']<=b['sampled'] and 96*b['full']<=b['area']<=828*b['full'])
+        moves=[tuple(map(int,r)) for r in re.findall(r'manet-z59: move=(\d+) posted=(\d+) read=(\d+) start=(\d+) end=(\d+)',text)]
+        data['moves59']=moves
+        if moves and all(i==j and p<=r<=s<=e for j,(i,p,r,s,e) in enumerate(moves)):
+            phase=data['timing'].get('phases',{})
+            clock=data['clock56']
+            if not phase and 'phase8_diagnostic' in data:
+                diagnostic=interval_rows(text,trace)
+                phase=diagnostic['phases']
+                clock=windows(text,diagnostic)
+                data['phase8_diagnostic']['clock']=clock.get(8)
+            down=phase.get(8,phase.get('8',{})).get('held',{}).get('start_us')
+            if down:
+                data['move_times59']=dict(first_post=moves[0][1]-down,first_end=moves[0][4]-down,
+                    worst=max(e-p for i,p,r,s,e in moves),count=len(moves))
+                for gap in clock.get(8,{}).get('gaps',[]):
+                    first=down+gap['offset']
+                    gap['delivered']=sum(first<=e<first+gap['gap'] for i,p,r,s,e in moves)
+    if ver in ('z60','z61','z62'):
+        from manet_z60_pacing import pacing
+        phase8=data.get('phase8_diagnostic',{})
+        data['pacing60']=pacing(text,data['timing'].get('phases',{}).get(8,phase8.get('phase')),
+                                data['clock56'].get(8,phase8.get('clock')),ring=ver in ('z61','z62'))
+    if ver in ('z60','z61','z62'):
+        from manet_z62_cost import filter_counts, thread_cost, drag
+        data['drag62']=drag(text,data)
+        if ver=='z62':
+            data['sampler62']=filter_counts(text)
+            data['thread62']=thread_cost(text,data['pacing60'],data['timing'].get('phases',{}).get(8))
+    layers=data.get('layers_'+ver,{})
+    if layers.get('two_row') and not layers.get('errors'):stats['two_row']=layers['two_row']
+    data['capture']=stats
+    data['draws']=[line.split('manet-z40: ')[1] for line in text.splitlines() if 'manet-z40: draw=' in line]
+    if stats.get('installed'):
+        from manet_z40_geometry import geometry
+        data['geometry']=geometry(data['draws'])
+    if ver in ('z32','z33','z34','z35','z36','z37','z38','z39','z40','z41','z42','z43','z44','z45','z46','z47','z48','z49','z50','z51','z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62'):
+        data['target_accounting']=verify_target(stats)
+    down=data.get('timing',{}).get('phases',{}).get(8,{})
+    if not down:down=data.get('timing',{}).get('phases',{}).get('8',{})
+    print(ver,data['errors'],data.get('snapshot'),data.get('retired'),down)
+    print(stats)
+    return data
+
+if __name__=='__main__':
+    results={v:review(v) for v in ('z25','z26','z27r','z28','z29','z30','z31','z32','z33','z34','z35','z36','z37','z38','z39','z40','z41','z42','z43','z45','z46','z47','z48','z49','z50','z51','z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62')}
+    (DIST/'z62-comparison.json').write_text(json.dumps(results,indent=2),encoding='utf8')

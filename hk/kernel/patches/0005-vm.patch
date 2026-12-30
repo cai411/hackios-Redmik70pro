@@ -1,0 +1,258 @@
+diff --git a/bsd/vm/vm_unix.c b/bsd/vm/vm_unix.c
+--- a/bsd/vm/vm_unix.c
++++ b/bsd/vm/vm_unix.c
+@@ -1724,7 +1724,19 @@ after_root_check:
+ #define PREBOOT_CRYPTEX_PATH "/private/preboot/Cryptexes"
+ #endif
+ 			error = vnode_lookup(PREBOOT_CRYPTEX_PATH, 0, &preboot_vp, vfs_context_current());
+-			if (error || srfmp->vp->v_mount != preboot_vp->v_mount) {
++			/*
++			 * (hakios) Or a volume of its own mounted on a directory right inside it: Darwin
++			 * grafts each cryptex image into the Preboot volume (graftdmg), so its files are
++			 * that volume's; this port mounts the image there as it is (bsd/miscfs/apfs), a
++			 * mount of its own whose covered directory is Preboot's Cryptexes/<name>.
++			 */
++			if (error == 0 && srfmp->vp->v_mount != preboot_vp->v_mount &&
++			    srfmp->vp->v_mount != NULL && srfmp->vp->v_mount->mnt_vnodecovered != NULLVP &&
++			    srfmp->vp->v_mount->mnt_vnodecovered->v_mount == preboot_vp->v_mount &&
++			    srfmp->vp->v_mount->mnt_vnodecovered->v_parent == preboot_vp) {
++				(void)vnode_put(preboot_vp);
++				preboot_vp = NULL;
++			} else if (error || srfmp->vp->v_mount != preboot_vp->v_mount) {
+ 				SHARED_REGION_TRACE_ERROR(
+ 					("shared_region: %p [%d(%s)] map(%p:'%s'): "
+ 					"not on process' root volume nor preboot volume\n",
+diff --git a/osfmk/mach/shared_region.h b/osfmk/mach/shared_region.h
+--- a/osfmk/mach/shared_region.h
++++ b/osfmk/mach/shared_region.h
+@@ -88,7 +88,13 @@
+ /* ARM64_TODO: move to higher memory */
+ #endif
+ #define SHARED_REGION_BASE_ARM64                0x180000000ULL
+-#define SHARED_REGION_SIZE_ARM64                0x180000000ULL
++/*
++ * hakios: 7 GiB and not 6. Darwin 27's dyld shared cache ends at 0x30794C000 and slides by up to 0x20000000
++ * (cache header: max slide 512 MiB): at most 0x32794C000, beyond 6 GiB from the base, and dyld's
++ * "syscall to map cache into shared region failed" (KERN_INVALID_ADDRESS) left nothing to run.
++ * A multiple of the 32 MiB a twig table nests on 16 KiB pages.
++ */
++#define SHARED_REGION_SIZE_ARM64                0x1C0000000ULL
+ #define SHARED_REGION_NESTING_BASE_ARM64        SHARED_REGION_BASE_ARM64
+ #define SHARED_REGION_NESTING_SIZE_ARM64        SHARED_REGION_SIZE_ARM64
+ #define SHARED_REGION_NESTING_MIN_ARM64         ?
+diff --git a/osfmk/vm/vm_dyld_pager.c b/osfmk/vm/vm_dyld_pager.c
+--- a/osfmk/vm/vm_dyld_pager.c
++++ b/osfmk/vm/vm_dyld_pager.c
+@@ -63,8 +63,18 @@
+ #if defined(HAS_APPLE_PAC)
+ #include <ptrauth.h>
+ #include <arm/misc_protos.h>
++#elif defined(__arm64__)
++#include <ptrauth.h>            /* (ptrauth_key: a core without pointer authentication runs arm64e code too) */
+ #endif /* defined(HAS_APPLE_PAC) */
+ 
++/*
++ * The arm64e fixup formats: with pointer authentication, and on a core without it (arm64) too, where
++ * an authenticated pointer is written unsigned (see bsd/dev/arm/kern_machdep.c).
++ */
++#if defined(HAS_APPLE_PAC) || defined(__arm64__)
++#define DYLD_PAGER_ARM64E_FIXUPS 1
++#endif
++
+ 
+ /* For speculation macros */
+ #if __arm64__
+@@ -557,7 +567,7 @@ fixupPage32(
+ 	return KERN_SUCCESS;
+ }
+ 
+-#if defined(HAS_APPLE_PAC)
++#if DYLD_PAGER_ARM64E_FIXUPS
+ /*
+  * Sign a pointer needed for fixups.
+  */
+@@ -576,6 +586,17 @@ signPointer(
+ 		*signedAddr = 0;
+ 		return KERN_SUCCESS;
+ 	}
++#if !defined(HAS_APPLE_PAC)
++	(void)loc;
++	(void)addrDiv;
++	(void)diversity;
++	(void)pager;
++	if (key > ptrauth_key_asdb) {
++		return KERN_FAILURE;
++	}
++	*signedAddr = unsignedAddr;     /* hakios: no pointer authentication, nothing is signed */
++	return KERN_SUCCESS;
++#else /* !defined(HAS_APPLE_PAC) */
+ 
+ 	uint64_t extendedDiscriminator = diversity;
+ 	if (addrDiv) {
+@@ -585,7 +606,14 @@ signPointer(
+ 	switch (key) {
+ 	case ptrauth_key_asia:
+ 	case ptrauth_key_asda:
+-		if (pager->dyld_a_key == 0 || arm_user_jop_disabled()) {
++		/*
++		 * dyld_a_key == 0 is the default shared region (launchd).  On Apple that means the
++		 * process-independent default key and the pointer is left as-is; the standard-PAC
++		 * backend instead derives a real key from the jop value (0 included) and the process
++		 * authenticates with it, so we must sign for key 0 too (same as the shared-region
++		 * pager -- vm_shared_region.c; docs/ARM64E.md milestone 3).
++		 */
++		if (arm_user_jop_disabled()) {
+ 			*signedAddr = unsignedAddr;
+ 		} else {
+ 			*signedAddr = (uintptr_t)pmap_sign_user_ptr((void *)unsignedAddr, key, extendedDiscriminator, pager->dyld_a_key);
+@@ -601,6 +629,7 @@ signPointer(
+ 		return KERN_FAILURE;
+ 	}
+ 	return KERN_SUCCESS;
++#endif /* !defined(HAS_APPLE_PAC) */
+ }
+ 
+ /*
+@@ -813,7 +842,7 @@ fixupCachePageAuth64(
+ 	} while (valid_chain);
+ 	return KERN_SUCCESS;
+ }
+-#endif /* defined(HAS_APPLE_PAC) */
++#endif /* DYLD_PAGER_ARM64E_FIXUPS */
+ 
+ 
+ /*
+@@ -922,7 +951,7 @@ fixup_page(
+ 	 * Route to the appropriate fixup routine
+ 	 */
+ 	switch (hdr->mwli_pointer_format) {
+-#if defined(HAS_APPLE_PAC)
++#if DYLD_PAGER_ARM64E_FIXUPS
+ 	case DYLD_CHAINED_PTR_ARM64E:
+ 		fixupPageAuth64(userVA, contents, pager, segInfo, pageIndex, false);
+ 		break;
+@@ -933,7 +962,7 @@ fixup_page(
+ 	case DYLD_CHAINED_PTR_ARM64E_SHARED_CACHE:
+ 		fixupCachePageAuth64(userVA, contents, pager, segInfo, pageIndex);
+ 		break;
+-#endif /* defined(HAS_APPLE_PAC) */
++#endif /* DYLD_PAGER_ARM64E_FIXUPS */
+ 	case DYLD_CHAINED_PTR_64:
+ 		fixupPage64(userVA, contents, link_info, segInfo, pageIndex, false);
+ 		break;
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -3331,7 +3331,7 @@ vm_shared_region_slide_page_v3(
+ 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
+ 			}
+ 
+-			if (jop_key != 0 && si->si_ptrauth && !arm_user_jop_disabled()) {
++			if (si->si_ptrauth && !arm_user_jop_disabled()) {
+ #if CONFIG_SPTM
+ 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
+ #else /* CONFIG_SPTM */
+@@ -3345,6 +3345,9 @@ vm_shared_region_slide_page_v3(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* __has_feature(ptrauth_calls) */
++			/* hakios: no pointer authentication, the pointer stays unsigned (see bsd/dev/arm/kern_machdep.c) */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// The new value for a rebase is the low 51-bits of the threaded value plus the slide.
+@@ -3550,7 +3553,7 @@ vm_shared_region_slide_page_v5(
+ 				discriminator = __builtin_ptrauth_blend_discriminator((void*)(((uintptr_t)uservaddr) + pageOffset), discriminator);
+ 			}
+ 
+-			if (jop_key != 0 && si->si_ptrauth && !arm_user_jop_disabled()) {
++			if (si->si_ptrauth && !arm_user_jop_disabled()) {
+ #if CONFIG_SPTM
+ 				pmap_batch_sign_user_ptr(rebaseLocation, (void *)value, key, discriminator, jop_key);
+ #else /* CONFIG_SPTM */
+@@ -3564,6 +3567,9 @@ vm_shared_region_slide_page_v5(
+ 			} else {
+ 				memcpy(rebaseLocation, &value, sizeof(value));
+ 			}
++#else /* __has_feature(ptrauth_calls) */
++			/* hakios: no pointer authentication, the pointer stays unsigned (see bsd/dev/arm/kern_machdep.c) */
++			memcpy(rebaseLocation, &value, sizeof(value));
+ #endif /* __has_feature(ptrauth_calls) */
+ 		} else {
+ 			// the value already has the correct low bits, so just add in the high8 if it exists
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -831,6 +831,55 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++/* manet: optional failure-only accounting. Never log addresses or allocate
++ * while walking the kernel map. Sample at most 65536 entries per snapshot. */
++static TUNABLE(int, manet_kmem_trace, "manet_kmem", 0);
++static unsigned manet_kmem_failures[2][2];
++
++static void
++manet_kmem_failed(vm_map_t map, vm_size_t size, kma_flags_t flags, unsigned tag,
++    kern_return_t kr, bool lookup)
++{
++	if (!manet_kmem_trace || map != kernel_map || startup_phase < STARTUP_SUB_KMEM ||
++	    !(flags & (KMA_DATA | KMA_DATA_SHARED))) {
++		return;
++	}
++	bool shared = (flags & KMA_DATA_SHARED) != 0;
++	unsigned n = os_atomic_inc(&manet_kmem_failures[shared][lookup], relaxed);
++	if (n > 4 && (n > 65536 || (n & (n - 1)))) {
++		return;
++	}
++	struct mach_vm_range r = *kmem_range(shared ? KMEM_RANGE_ID_DATA_SHARED : KMEM_RANGE_ID_DATA_PRIVATE);
++	vm_map_offset_t cur = r.min_address;
++	vm_map_size_t total = 0, largest = 0;
++	unsigned visited = 0;
++	bool complete = false;
++	if (lookup && n <= 1024) {
++		vm_map_ilk_lock(map);
++		vm_map_entry_t it = vm_map_store_lookup_entry(map, cur, true);
++		while (it != vm_map_to_entry(map) && it->vme_start < r.max_address && visited < 65536) {
++			if (it->vme_start > cur) {
++				vm_map_size_t gap = it->vme_start - cur;
++				total += gap;
++				largest = MAX(largest, gap);
++			}
++			cur = MAX(cur, it->vme_end);
++			it = it->vme_next;
++			visited++;
++		}
++		complete = it == vm_map_to_entry(map) || it->vme_start >= r.max_address;
++		if (complete && cur < r.max_address) {
++			total += r.max_address - cur;
++			largest = MAX(largest, r.max_address - cur);
++		}
++		vm_map_ilk_unlock(map);
++	}
++	printf("manet-kmem: %s %s n=%u kr=%d bytes=%llu tag=%u spanKB=%llu freeKB=%llu maxKB=%llu entries=%u complete=%u\n",
++	    shared ? "shared" : "private", lookup ? "va" : "pages", n, kr, (unsigned long long)size, tag,
++	    (unsigned long long)(mach_vm_range_size(&r) >> 10), (unsigned long long)(total >> 10),
++	    (unsigned long long)(largest >> 10), visited, (unsigned)complete);
++}
++
+ static kmem_return_t
+ kmem_alloc_guard_internal(
+ 	vm_map_t                map,
+@@ -984,6 +1033,7 @@
+ 			    &wired_page_list);
+ 		}
+ 		if (__improbable(kmr.kmr_return != KERN_SUCCESS)) {
++			manet_kmem_failed(map, map_size, flags, guard.kmg_tag, kmr.kmr_return, false);
+ 			goto out_error;
+ 		}
+ 	}
+@@ -1038,6 +1088,7 @@
+ 
+ 	if (__improbable(KERN_SUCCESS != kmr.kmr_return)) {
+ 		vm_object_deallocate(object);
++		manet_kmem_failed(map, map_size, flags, guard.kmg_tag, kmr.kmr_return, true);
+ 		goto out_error;
+ 	}
+ 

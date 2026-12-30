@@ -1,0 +1,326 @@
+"""Read the one retained transcript. Never count snapshots as panel frames."""
+from pathlib import Path
+import json,re
+from manet_z20e_compare import inspect,DIST,primary,live_transcript
+
+def counters(text,key):
+    lines=re.findall(re.escape(key)+r'([a-zA-Z0-9_]+=+[0-9]+(?: [a-zA-Z0-9_]+=[0-9]+)*)',text)
+    if len(lines)!=1:return None
+    return {k:int(v) for k,v in re.findall(r'([a-zA-Z0-9_]+)=(\d+)',lines[0])}
+
+def verify_target(stats):
+    # Keep the original swap-boundary verdict intact. A driver write
+    # interval does not establish a CA frame or a multi-plane swap.
+    q=stats['lookups']
+    k,u,t,img,clip=(stats[key] for key in ('submitted','sent','begins','image_calls','seen'))
+    if not all((q,k,u,t,img,clip)):
+        return {'verified':False,'reason':'missing counters'}
+    jobs=stats.get('two_row',dict(count=0,area=0))
+    if img['image_jobs'] or clip['sent']!=jobs['count'] or img['packed_rows']%128:
+        return {'verified':False,'reason':'unattributed jobs'}
+    packed=img['packed_rows']//128
+    live=stats.get('mixed') or dict(ok=0,attempt=0,area=0,used=0,applied=0,reject=0)
+    plane=stats.get('trials') or dict(ok=0,jobs=0,whole=0,equal=0,pixels=0)
+    current=stats.get('current76',{})
+    checks={
+        'plane':plane['whole']<=plane['ok']==plane['jobs']<=2+stats.get('full_reserve',0) and plane['equal']<=plane['ok']
+                and plane['pixels']>=plane['whole']*828*1792,
+        'live':live['applied']+live['reject']==live['ok']==live['attempt']<=(48 if stats.get('direct47') else 6)
+               and 32*live['applied']<=live['used']<=828*live['applied']
+               and live['used']<=live['area']<=828*live['ok'],
+        'kernel': k['submitted']==k['done']==u['sent']==u['ok']==u['audit']
+                  and not (k['timeout'] or u['bad'] or u['failed']),
+        'counts': sum(r['ok'] for r in current.values())+packed+jobs['count']+live['ok']+t['audited']+q['ready']+plane['ok']==u['sent']
+                  and q['whole']<=q['ready']==q['jobs'] and t['sent']==t['audited'],
+        'target': q['multi']<=q['direct']<=q['bound']<=q['lookups'] and
+                  q['hits']<=q['bound'] and q['hits']<=q['pixels']<=828*q['hits']
+                  and (not q['hits'] or q['ready']>0),
+    }
+    area=u['pixels']-sum(r['area'] for r in current.values())-jobs['area']-packed*32768-t['pixels']-live['area']-(stats['rect52']['area'] if stats.get('rect52') else plane['ok']*828*1792)
+    checks['area']=k['pixels']==u['pixels'] and (
+        q['whole']*828*1792+(q['ready']-q['whole'])*1024<=area<=q['ready']*828*1792)
+    if stats.get('sparse'):
+        checks['selected_area']=stats['sparse']['area']==area
+    return dict(verified=all(checks.values()),checks=checks,packed=packed,target_pixels=area)
+
+def gesture_evidence(raw):
+    # The panic replay can duplicate the live messages or retain missing
+    # lines. Require the sequence and the final ACK within a single stream.
+    segments=raw.split("== PANIC:",1)
+    checks=[]
+    for part in segments:
+        up=list(re.finditer(r'manet-c30: auto37 up=(\d+) ms=(\d+) count=26\b',part))
+        if [m[1] for m in up]!=list("0123"):
+            continue
+        corner=re.findall(r'manet-z70: upper-right x=(\d+) y=(\d+) ms=(\d+)',
+                          part[up[2].end():up[3].start()])
+        point=list(map(int,corner[0])) if len(corner)==1 else None
+        ack=re.search(r'manet-c30: ack37 pid=\d+ raw=104 merge=0 drop=0 wake=\d+ pass=104 down=4 move=96 up=4 fail=0\b',
+                      part[up[3].end():])
+        checks.append(dict(complete=bool(ack),start=point,corner_verified=bool(ack and point
+            and point[:2]==[57671,300] and int(up[2][2])<point[2]<int(up[3][2]))))
+    return dict(streams=checks,
+                abort_pids=sorted({int(x) for x in re.findall(r'userabort: Spotlight\[(\d+)\] aborts',raw)}),
+                crash_pids=sorted({int(x) for x in re.findall(r'hakios: crash Spotlight\[(\d+)\]',raw)}))
+
+def diagnose76(data,text):
+    """Cross-check 816-column packets against gesture counters and driver time.
+    A shared time window is not proof that a polygon reached that display write.
+    """
+    from manet_z55_timing import correlate
+    from manet_z20e_compare import measure
+    from manet_z20_timing import interval_rows
+    client=data['display72'].get('manet-ca23: sent=')
+    if not client or not all(data['current76'].values()):return
+    timing=data.get('timing',{})
+    if not timing.get('rows') and data.get('confirmed_only'):
+        trace=[]
+        measure(text,trace=trace)
+        timing=interval_rows(text,trace)
+    jobs=correlate(text,client,timing)
+    result=data['continuity76']=dict(errors=list(jobs['errors']),phases={})
+    candidates=[j for j in jobs['jobs'] if j['w']==816 and j['h']>=11 and not j['queue']]
+    result['packet_count']=len(candidates)
+    for p,c in data['current76'].items():
+        n=c['jobs']
+        work,candidates=candidates[:n],candidates[n:]
+        if (len(work)!=n or any(j['g']!=1+(p==8) for j in work) or
+             sum(j['w']*j['h'] for j in work)!=c['area'] or
+             sum(j['us'] for j in work)!=c['us'] or max((j['us'] for j in work),default=0)!=c['peak']):
+            result['errors'].append(f'ambiguous packet association {p}')
+            continue
+        held=timing.get('phases',{}).get(p,{}).get('held')
+        if not held:continue
+        a,b=held['start_us'],held['stop_us']
+        writes=[r['end'] for r in timing['rows'] if r['fence'] and a<=r['end']<b]
+        gaps=list(zip([a]+writes,writes+[b]))
+        concurrent=sum(any(l<=j['end']<r for j in work) for l,r in gaps[:-1])
+        result['phases'][p]=dict(writes=len(writes),write_intervals_with_completion=concurrent,
+            peak_gap_us=max(r-l for l,r in gaps),job_numbers=[j['job'] for j in work],
+            starts_us=[j['start']-a for j in work],outside=sum(not a<=j['start']<b for j in work))
+    if candidates:result['errors'].append('extra 816-wide packets')
+
+def review(ver):
+    interval=236 if ver in ('z45','z46','z47','z48','z49','z50','z51','z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76') else 301
+    path=DIST/f'xnu-var53c37{ver}-auto-startup-ram2c-container-t{interval}.log'
+    data=inspect(path)
+    raw=path.read_bytes().decode('utf8','replace')
+    data['gesture_evidence']=gesture_evidence(raw)
+    text=primary(live_transcript(raw)[0])
+    if ver=='z76':
+        data['current76']={p:counters(text,f'manet-z76g: p={p} ') for p in (4,6,8)}
+        data['spans76']={p:counters(text,f'manet-z76: p={p} ') for p in (4,6,8)}
+        data['history76']=counters(text,'manet-z76h: ')
+
+    if ver in ('z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        if ver in ('z72','z72b','z73','z74','z75','z75b','z76'):
+            plane_lines='\n'.join(line for line in text.splitlines() if 'manet-z72: candidates=' in line)
+            data['plane72']=counters(plane_lines,'manet-z72: ')
+            data['rejections72']=re.findall(r'manet-z72: (input|gate)=(\d+) n=(\d+)',text)
+        data['pressure71']=re.findall(r'manet-z71: pressure kind=(\d+) n=(\d+) request=(\d+) local=(\d+) global=(\d+) slots=(\d+)',raw.split('== PANIC:',1)[0])
+        if ver in ('z73','z74','z75','z75b','z76'):
+            from manet_z73_evidence import projection
+            data['uv73']=projection(text)
+        if ver in ('z74','z75','z75b','z76'):
+            data['tile74']=counters(text,'manet-z74: ')
+        if ver in ('z75','z75b','z76'):
+            data['actual75']=counters(text,'manet-z75: ')
+        data['pair70']=counters(text,'manet-z70: pair ')
+        bindings=set(re.findall(r'manet-z70: bind=(-?\d+) registered=([01])',raw))
+        data['binding70']=[list(map(int,v)) for v in sorted(bindings)]
+        data['display72']={}
+        for key in ('manet-z41: trials=', 'manet-z52: area=', 'manet-ca23: sent=', 'manet-c30: CA23 k submitted='):
+            tag=key.rsplit(' ',1)[0]+' '
+            lines='\n'.join(l for l in text.splitlines() if key in l)
+            data['display72'][key]=counters(lines,tag)
+    if ver in ('z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        from manet_z68_evidence import native
+        data['native68']=native(text)
+    if ver in ('z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        from manet_z64_evidence import evidence
+        data['evidence64']=evidence(text)
+    if ver in ('z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        from manet_z66_evidence import discovery
+        data['discovery66']=discovery(text)
+        if not data.get('timing',{}).get('rows'):
+            if ver in ('z75','z75b','z76') and data.get('timing',{}).get('reason')=='unchecked swaps':
+                # Preserve the full-window rejection. Count only driver-acknowledged writes.
+                from manet_z20e_compare import measure
+                from manet_z20_timing import interval_rows
+                trace=[]
+                measure(text,trace=trace)
+                writes=[r for r,_ in trace if r['m']==1]
+                extra=[r for r,_ in trace if r['m'] not in (1,2)]
+                if (trace and writes and extra==[trace[0][0]] and trace[0][1]['p']==2 and
+                    not extra[0]['e'] and not extra[0]['n'] and not data['invalid'] and
+                    not data['failures'] and not data['bad'] and data['retained']['unconfirmed']==1 and
+                    all(r['n']==i and r['e']==0x3800+i and r['s'] and not r['bad'] and not r['err']
+                        for i,r in enumerate(writes,2)) and
+                    all(r['s'] and r['l']==1 and not any(r[k] for k in 'n e px c g w b v d r bad err'.split())
+                        for r,_ in trace if r['m']==2) and
+                    data['retired']==[(str(writes[-1]['n']),str(writes[-1]['e']),str(writes[-1]['s']),'1')] and
+                    re.findall(r'manet-c30: stopV completed=(\d+) head=\d+ safe=(\d+)',text)==[(str(writes[-1]['n']),'1')]):
+                    data['confirmed_only']=dict(unchecked=extra[0]['f'],verified=False,
+                        phases=interval_rows(text,trace)['phases'],writes=len(writes))
+            data['errors'].append('missing verified gesture timing')
+            sent=[row for row in text.splitlines() if row.startswith('manet-ca23: sent=')]
+            if ver=='z76':diagnose76(data,text)
+            data['capture']={'sent':counters(sent[0],'manet-ca23: ') if len(sent)==1 else None}
+            data['presenter_records']=[line for line in text.splitlines() if
+                line.startswith(('manet-z16u: status=', 'manet-z16k: retired=',
+                                 'manet-c30: auto37 stop=', 'manet-c30: stopV completed=',
+                                 'manet-z16f1: probe ', 'manet-z40: installed='))]
+            print(ver,data['errors'],data['discovery66'],data['presenter_records'])
+            return data
+    if ver in ('z47','z49','z50','z51','z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76') and data.get('timing',{}).get('reason')=='unchecked swaps':
+        from manet_z20e_compare import measure
+        from manet_z20_timing import interval_rows
+        trace=[]
+        measure(text,trace=trace)
+        unknown=[(r['f'],s['p']) for r,s in trace if r['m'] not in (1,2)]
+        if len(unknown)==1 and unknown[0][1]==2 and trace[0][0]['f']==unknown[0][0]:
+            data['phase8_diagnostic']={'verified':False,'unchecked':unknown,
+                                       'phase':interval_rows(text,trace)['phases'][8]}
+    stats={'full_reserve':4} if ver in ('z72','z72b','z73','z74','z75','z75b','z76') else {}
+    for prefix,key in [('manet-z40: ','installed'),('manet-z40: ','intervals'),('manet-z39: ','sources'),('manet-z38: ','zero'),('manet-z38: ','proj'),('manet-z36: ','mixed'),('manet-z36: ','found'),('manet-z34: ','flush'),('manet-z33: ','sparse'),('manet-z32: ','lookups'),('manet-z31: ','query'),('manet-z31: ','sid'),('manet-c30: CA23 k ','submitted'),('manet-z30: ','rows'),('manet-z29clip: ','seen'),('manet-z28: ','fg'),('manet-z28: ','anchored'),('manet-z26: ','begin'),('manet-z26: ','blends'),('manet-z26: bucket ','samples'),
+                       ('manet-ca24: ','begins'),('manet-ca23: ','sent'),('manet-ca23: ','image_calls')]:
+        entries=[line for line in text.splitlines() if prefix+key+'=' in line]
+        stats[key]=counters(entries[0],prefix) if len(entries)==1 else None
+    if ver in ('z37','z38','z39','z40','z41','z42','z43','z44','z45','z46','z47','z48','z49','z50','z51','z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        for key in ('seen','matched'):
+            lines=[line for line in text.splitlines() if 'manet-z37: '+key+'=' in line]
+            stats['trace_'+key]=counters(lines[0],'manet-z37: ') if len(lines)==1 else None
+    lines=[line for line in text.splitlines() if 'manet-z41: trials=' in line]
+    if len(lines)==1:stats['trials']=counters(lines[0],'manet-z41: ')
+    if 'manet-z42: surface=' in text:
+        drops=counters(text,'manet-z42: ')
+        stats['guards']=drops
+        if drops and stats.get('trials'):
+            trial=stats['trials']
+            stats['guard_balance']=(
+                sum(drops[k] for k in 'surface source stride address rowMismatch dimensions format capacity'.split())+trial['valid']==trial['geometry']
+                and sum(drops[k] for k in 'group window pending touch target alias budget result'.split())==trial['skipped'])
+    if 'manet-z44: s0=' in text:
+        stats['samplers']=counters(text,'manet-z44: ')
+    if 'manet-z46: tables=' in text:stats['nearest']=counters(text,'manet-z46: ')
+    if 'manet-z47: plain=' in text:stats['direct47']=counters(text,'manet-z47: ')
+    if 'manet-z48: saved=' in text:stats['spans48']=counters(text,'manet-z48: ')
+    if 'manet-z49: first=' in text:stats['chain49']=counters(text,'manet-z49: ')
+    if 'manet-z50: published=' in text:
+        scope=stats['scope50']=counters(text,'manet-z50: ')
+        if scope and stats.get('spans48') and stats.get('chain49'):
+            stats['scope_balance']=(
+                scope['desktop']<=scope['blocks']<=scope['published']
+                and scope['remote']<=scope['attributed']<=stats['spans48']['hits']
+                and scope['direct']+scope['temp']<=scope['attributed']
+                and 96*scope['direct']<=scope['pixels']<=(256 if 'manet-z51: rows=' in text else 255)*scope['direct']
+                and scope['attributed']-scope['temp']==stats['chain49']['tasks'])
+    if ver in ('z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):stats['rect52']=counters(text,'manet-z52: ')
+    if ver in ('z53','z54','z55','z56','z57','z58','z59','z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        for key,field in [('operands','multi='),('operand_calls','multiCalls=')]:
+            lines=[line for line in text.splitlines() if 'manet-z53: '+field in line]
+            if len(lines)==1:stats[key]=counters(lines[0],'manet-z53: ')
+    if 'manet-z55: opened=' in text:
+        from manet_z55_timing import correlate
+        data['timeline55']=correlate(text,stats['sent'],data['timing'])
+    if ver in ('z56','z57','z58','z59','z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        from manet_z56_clock import windows
+        data['clock56']=windows(text,data['timing'])
+    if ver=='z57':
+        records=[]
+        for key in ['candidates=', 'desktop=0 ', 'desktop=1 ']:
+            lines=[line for line in text.splitlines() if 'manet-z57: '+key in line]
+            if len(lines)!=1:raise ValueError('missing or duplicate z57 '+key)
+            records.append(counters(lines[0],'manet-z57: '))
+        sampler,off,desktop=records
+        stats['sample57']=sampler
+        stats['workers57']=[off,desktop]
+        stats['balance57']=(not sampler['bad'] and
+            32*sampler['rows']<=sampler['pixels']<=828*sampler['rows'] and
+            (not sampler['rows'] or sampler['checked']>=32) and
+            all(b['elapsed']==b['lead']+b['body']+b['tail'] and
+                max(b['slow'],b['observed'])<=b['calls'] for b in [off,desktop]))
+    if ver in ('z58','z59','z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        from manet_z58_cost import profile
+        stats['cost58']=profile(text)
+    if ver in ('z59','z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        for name,tag in [('matrix59','trials'),('chain59','sampled')]:
+            records=[line for line in text.splitlines() if 'manet-z59: '+tag+'=' in line]
+            if len(records)!=1:raise ValueError('missing or duplicate '+tag)
+            stats[name]=counters(records[0],'manet-z59: ')
+        a,b=stats['matrix59'],stats['chain59']
+        stats['balanced59']=(a['bad']==0 and a['hits']+a['audits']<=a['trials'] and
+            96*a['hits']<=a['pixels']<=256*a['hits'] and b['argb']+b['mask']+b['half']==b['full']
+            and b['full']<=b['pair']<=b['sampled'] and 96*b['full']<=b['area']<=828*b['full'])
+        moves=[tuple(map(int,r)) for r in re.findall(r'manet-z59: move=(\d+) posted=(\d+) read=(\d+) start=(\d+) end=(\d+)',text)]
+        data['moves59']=moves
+        if moves and all(i==j and p<=r<=s<=e for j,(i,p,r,s,e) in enumerate(moves)):
+            phase=data['timing'].get('phases',{})
+            clock=data['clock56']
+            if not phase and 'phase8_diagnostic' in data:
+                diagnostic=interval_rows(text,trace)
+                phase=diagnostic['phases']
+                clock=windows(text,diagnostic)
+                data['phase8_diagnostic']['clock']=clock.get(8)
+            down=phase.get(8,phase.get('8',{})).get('held',{}).get('start_us')
+            if down:
+                data['move_times59']=dict(first_post=moves[0][1]-down,first_end=moves[0][4]-down,
+                    worst=max(e-p for i,p,r,s,e in moves),count=len(moves))
+                for gap in clock.get(8,{}).get('gaps',[]):
+                    first=down+gap['offset']
+                    gap['delivered']=sum(first<=e<first+gap['gap'] for i,p,r,s,e in moves)
+    if ver in ('z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        from manet_z60_pacing import pacing
+        phase8=data.get('phase8_diagnostic',{})
+        data['pacing60']=pacing(text,data['timing'].get('phases',{}).get(8,phase8.get('phase')),
+                                data['clock56'].get(8,phase8.get('clock')),ring=ver in ('z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'))
+    if ver in ('z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        from manet_z62_cost import filter_counts, thread_cost, drag
+        data['drag62']=drag(text,data)
+        if ver=='z62':
+            data['sampler62']=filter_counts(text)
+        if ver in ('z63r','z63'):
+            from manet_z62_cost import blend_counts
+            data['blend63']=blend_counts(text)
+        if ver in ('z62','z63r','z63'):
+            data['thread62']=thread_cost(text,data['pacing60'],data['timing'].get('phases',{}).get(8))
+            if 'phase8_diagnostic' in data:
+                # Keep the full-run rejection. Check the drag independently
+                # and distinguish duplicate submissions from fresh writes.
+                segment=data['phase8_diagnostic']
+                subset=[r for r,s in trace if s['p']==8]
+                writes=[r for r in subset if r['m']==1]
+                copies=[r for r in subset if r['m']==2]
+                contiguous=bool(writes) and all(
+                    r['n']==writes[0]['n']+i and r['e']==0x3800+r['n']
+                    and r['s'] and not r['bad'] and not r['err'] for i,r in enumerate(writes))
+                unchanged=all(r['s'] and r['l']==1 and not any(
+                    r[k] for k in 'n e px c g w b v d r bad err'.split()) for r in copies)
+                segment['drag_records']=dict(writes=len(writes),duplicates=len(copies),
+                    continuous_fences=bool(contiguous),duplicate_fields_ok=unchanged,
+                    complete=len(subset)==len(writes)+len(copies))
+                segment['thread62']=thread_cost(text,data['pacing60'],segment['phase'])
+                segment['rows']=[r for r in interval_rows(text,trace)['rows'] if r['phase']==8]
+    layers=data.get('layers_'+ver,{})
+    if layers.get('two_row') and not layers.get('errors'):stats['two_row']=layers['two_row']
+    if ver=='z76' and all(data['current76'].values()):stats['current76']=data['current76']
+    if ver=='z76':diagnose76(data,text)
+    data['capture']=stats
+    data['draws']=[line.split('manet-z40: ')[1] for line in text.splitlines() if 'manet-z40: draw=' in line]
+    if stats.get('installed'):
+        from manet_z40_geometry import geometry
+        data['geometry']=geometry(data['draws'])
+    if ver in ('z32','z33','z34','z35','z36','z37','z38','z39','z40','z41','z42','z43','z44','z45','z46','z47','z48','z49','z50','z51','z52','z53','z54','z55','z56','z57','z58','z59','z60','z61','z62','z63r','z63','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76'):
+        data['target_accounting']=verify_target(stats)
+    down=data.get('timing',{}).get('phases',{}).get(8,{})
+    if not down:down=data.get('timing',{}).get('phases',{}).get('8',{})
+    print(ver,data['errors'],data.get('snapshot'),data.get('retired'),down)
+    print(stats)
+    return data
+
+if __name__=='__main__':
+    import sys
+    last=sys.argv[1] if len(sys.argv)>1 else 'z76'
+    assert last in ('z71','z72','z72b','z73','z74','z75','z75b','z76')
+    results={v:review(v) for v in ('z61','z64','z65','z66','z67','z68','z69','z70','z71','z72','z72b','z73','z74','z75','z75b','z76') if v<=last and (v!='z75' or last=='z75' or (DIST/'xnu-var53c37z75-auto-startup-ram2c-container-t236.log').is_file())}
+    (DIST/(last+'-comparison.json')).write_text(json.dumps(results,indent=2),encoding='utf8')

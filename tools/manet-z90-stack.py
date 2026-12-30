@@ -1,0 +1,91 @@
+"""Exercise ordered 828-wide overlays with the existing CA23 mock decoder."""
+from pathlib import Path
+path=Path(__file__).with_name('manet-z85-integration.py')
+src=path.read_text().replace('z85-final-parts','z90-final-parts').replace('manet-z85-user.py','manet-z90-user.py')
+def edit(a,b):
+    global src
+    assert src.count(a)==1,a
+    src=src.replace(a,b)
+edit('ca23_done==20','ca23_done==24')
+edit('c23_sent==20','c23_sent==24')
+edit("edit('out/z23-parts','out/z90-final-parts')", """edit('out/z23-parts','out/z90-final-parts')
+edit('#include <unistd.h>','#include <unistd.h>\\n#include <sys/wait.h>')
+edit('    if(fault==1)r->fence++;','''    if(fault==1)r->fence++;
+    if(fault==3){
+        assert(r->width==816 && r->height>8);
+        ((uint32_t*)(uintptr_t)r->output)[816*7+15]^=1;
+    }''')""")
+edit('    assert(!c41_consume(bottom,bottom,top,828));mapped=0;',r'''
+    assert(!c41_consume(bottom,bottom,top,828));mapped=0;
+    struct c50_tag old90=c50_current;
+    unsigned group90=zc_group;
+    uint32_t *base90=c23_base,*dst90=c23_dst;
+    stamp+=100000;c56_base[3]=stamp-20000;zc_group=2;c76_held=4;
+    struct c50_tag t90={.polygon=700,.task=410,.image=(uintptr_t)out,.width=828,.height=1792,.pitch=3312};
+    assert(c90_target(&t90));
+    t90.desktop=1;assert(!c90_target(&t90));t90.desktop=0;
+    t90.pitch=3328;assert(!c90_target(&t90));t90.pitch=3312;
+    t90.height=1793;assert(!c90_target(&t90));t90.height=1792;
+    for(unsigned j=0;j<828*100;j++)expect[j]=out[j]=0xff132422;
+    for(unsigned layer=0;layer<4;layer++){
+        if(layer==2)stamp+=90000;
+        t90.polygon++;t90.task++;
+        if(layer==1){
+            t90.pitch=3328;assert(!c76_open(&t90,quad,4,state));t90.pitch=3312;
+            out[829]^=0x100;expect[829]^=0x100;
+        }
+        assert(c76_open(&t90,quad,4,state));
+        assert(c90_phase==4 && c90_follow==(layer&1));
+        c50_current=t90;
+        for(unsigned j=0;j<100;j++){
+            unsigned y=layer==3?99-j:j;
+            uint32_t *d=out+828*y;
+            for(unsigned x=0;x<828;x++){
+                fast[x]=0x80201008u+((layer>>1)<<12)+(x%16);
+                expect[828*y+x]=oracle(fast[x],expect[828*y+x]);
+            }
+            for(unsigned x=0;x<828;x+=207){
+                c58_over(d+x,d+x,fast+x,207);
+                memset(fast+x,0,207*4);
+            }
+        }
+        if(layer==3){
+            pid_t child=fork();
+            assert(child>=0);
+            if(!child){
+                fault=3;
+                assert(!c76_finish(t90));
+                assert(c23_closed && c23_bad==1 && !c23_gate && !c90_rotate);
+                assert(!memcmp(out,expect,828*100*4) && c76_phase[4].cpu==82800);
+                assert(c23_base==base90 && c23_dst==dst90 && !c90_last.phase);
+                assert(!c76_open(&t90,quad,4,state));
+                _exit(0);
+            }
+            int status=0;
+            assert(waitpid(child,&status,0)==child && WIFEXITED(status) && WEXITSTATUS(status)==0);
+            puts("PASS corrupted rotating audit row, all 82800 pixels recovered and admission closed");
+        }
+        assert(c76_finish(t90));
+        assert(!memcmp(out,expect,828*100*4));
+        assert(!c23_gate && !c90_phase && !c90_rotate && c23_base==base90 && c23_dst==dst90);
+    }
+    struct c90_stat s90=c90_stat[4];
+    assert(s90.jobs==4 && s90.ok==4 && s90.applied==4*82800 && s90.mixed==s90.applied);
+    assert(s90.pairs==2 && s90.follow==2 && s90.peak==2 && s90.chain==1);
+    assert(s90.linked==82800-207 && s90.back>=s90.linked && s90.front>=82800);
+    assert(s90.full==2 && s90.check<s90.area && s90.check>s90.area/2);
+    assert(s90.area==s90.staged+s90.tail);
+    assert(!c90_recent(&t90,4,(unsigned)stamp));
+    t90.task++;t90.polygon++;
+    assert(!c90_recent(&t90,4,(unsigned)stamp+12000));
+    assert(!c90_recent(&t90,2,(unsigned)stamp));
+    stamp+=100000;
+    assert(c76_open(&t90,quad,4,state));c50_current=t90;
+    for(unsigned i=0;i<96;i++)fast[i]=0x80123310;
+    assert(c76_span(out,out,fast,96));out[0]^=2;uint32_t newer=out[0];
+    c76_held=0;assert(!c76_finish(t90));
+    assert(out[0]==newer && c76_phase[4].stale==1 && !c23_gate && !c90_phase);
+    c50_current=old90;zc_group=group90;
+    puts("PASS 828 upstream four layers, changed background, row reorder, exact fallback, expiry and restored handles");
+''')
+exec(compile(src,str(path),'exec'),dict(__file__=str(path)))

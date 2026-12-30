@@ -1,0 +1,118 @@
+/* Trial a complete 1:1 desktop surface while RenderState owns its inputs.
+ * The CA23 gate protects the snapshots until the synchronous polygon returns.
+ * Do not infer the compositing operator from geometry. Only Sover callers
+ * with matching live pixels may consume the result. */
+static unsigned c41_try,c41_geom,c41_valid,c41_busy,c41_jobs,c41_ok,c41_mixed,c41_equal;
+static unsigned c41_gate,c41_on,c41_hits,c41_pixels,c41_diff,c41_changed,c41_elapsed,c41_skip;
+static unsigned c41_sid,c41_serial,c41_count,c41_whole;
+static uintptr_t c41_base;
+static uint64_t c41_map[(828*1792+63)/64];
+static int c41_check(uintptr_t addr,int again){
+    struct ca31_req q={.ptr={0,addr,0},.n=828};
+    if(ioctl(zd_fd,_IOWR('H',52,struct ca31_req),&q))return 0;
+    struct ca31_view *d=q.view+1;
+    if(!c31_valid(d) || d->writers!=1 || !d->serial || d->x || d->y ||
+       d->w!=828 || d->h!=1792 || d->pitch!=3328)return 0;
+    if(again)return c41_sid==d->sid && c41_serial==d->serial;
+    c41_sid=d->sid;c41_serial=d->serial;return 1;
+}
+static int c41_begin(const uint8_t *state,const struct c40_vertex *v,unsigned n){
+    if(n!=4 || !v || !state || ZB_GET(c41_jobs)>=2 || ZB_GET(c41_elapsed)>8000 ||
+       c24_word(state+0x124)!=1 || c24_word(state+16)!=1 ||
+       c24_word(state+32)!=828 || c24_word(state+36)!=1792)return 0;
+    ZB_ADD(c41_try);
+    const uint8_t *ctx=(const uint8_t *)c40_ptr(state);
+    if(!ctx)return 0;
+    const uint8_t *sw=(const uint8_t *)c40_ptr(ctx+16);
+    unsigned short kind=0;
+    if(!sw)return 0;
+    memcpy(&kind,sw+0x90,2);
+    if(kind!=3)return 0;
+    const int clip[4]={0,0,828,1792};
+    if(memcmp(clip,state+0x110,16))return 0;
+    for(unsigned i=0;i<4;i++){
+        unsigned u=i==1 || i==2,t=i>=2;
+        if(v[i].x!=828*u || v[i].y!=1792*t || v[i].w!=1 ||
+           __builtin_fmaf(v[i].uv[0],c40_float(sw+0x60),c40_float(sw+0x68))!=u ||
+           __builtin_fmaf(v[i].uv[1],c40_float(sw+0x64),c40_float(sw+0x6c))!=t)return 0;
+    }
+    ZB_ADD(c41_geom);
+    const uint8_t *surface=(const uint8_t *)c40_ptr(sw+0xb0);
+    uintptr_t src=c40_ptr(state+8),pitch=c40_ptr(state+24);
+    if(!surface || !src || (src&3) || pitch<3312 || pitch>65536 || (pitch&3) ||
+       c40_ptr(surface+0xa8)!=src || c40_ptr(surface+0xa0)!=pitch ||
+       c24_word(surface+0x40)!=828 || c24_word(surface+0x44)!=1792 ||
+       (c24_word(surface+0x64)&7) || c40_ptr(surface+0xb8)<pitch*1791+3312)return 0;
+    ZB_ADD(c41_valid);
+    if(!zb_lock(&c23_gate)){ZB_ADD(c41_busy);return 0;}
+    unsigned group=ZB_GET(zc_group);
+    if(!group || group>2 || !c23_window() || !c23_collect() || c23_time()<ZB_GET(c24_touch_until) ||
+       c41_jobs>=2 || c41_elapsed>8000)goto skip;
+    uintptr_t dst=c40_ptr(ctx+0xa38);
+    if(!dst || !c41_check(dst,0)){
+        dst=c40_ptr(ctx+0xa40);
+        if(!dst || !c41_check(dst,0))goto skip;
+    }
+    zb_buf a={(void *)src,1792,828,pitch},b={(void *)dst,1792,828,3328};
+    if(src==dst || !c23_image_valid(&a,828,1792) || !c23_image_valid(&b,828,1792) ||
+       c23_alias(&a,&b) || !c23_begin(group-1,828,1792))goto skip;
+    uint64_t start=c23_time();
+    unsigned mixed=0;c23_count=0;
+    for(unsigned y=0;y<1792;y++){
+        unsigned o=y*832;
+        memcpy(c23_src+o,(const void *)(src+y*pitch),3312);
+        memcpy(c23_base+o,(const void *)(dst+y*3328),3312);
+        memset(c23_src+o+828,0,16);memset(c23_base+o+828,0,16);
+        if(!mixed)mixed=c23_overlap(c23_src+o,c23_base+o,828);
+    }
+    if(mixed)ZB_ADD(c41_mixed);
+    ZB_ADD(c41_jobs);c23_groups[group-1].sources+=2;c23_groups[group-1].pairs++;
+    c23_issue(NULL);
+    if(!c23_accept())goto skip;
+    ZB_ADD(c41_ok);
+    ZB_SET(c41_elapsed,(unsigned)(c23_time()-start));
+    if(!c41_check(dst,1))goto skip;
+    c41_base=dst;c41_count=0;memset(c41_map,0,sizeof(c41_map));
+    ZB_SET(c41_on,1);
+    return 1;
+skip:
+    ZB_ADD(c41_skip);ZB_SET(c23_gate,0);return 0;
+}
+static int c41_consume(uint32_t *dst,const uint32_t *bg,const uint32_t *fg,unsigned long n){
+    if(!ZB_GET(c41_on) || !n || n>828 || !dst || dst!=bg || !fg || fg==dst ||
+       zb_partial(fg,dst,4*n) || !zb_lock(&c41_gate))return 0;
+    int hit=0;
+    if(!ZB_GET(c41_on))goto end;
+    uintptr_t off=(uintptr_t)dst-c41_base;
+    if(off>=1792*3328 || off%4 || off%3328+4*n>3312)goto end;
+    unsigned i=off/4;
+    if(memcmp(c23_src+i,fg,4*n) || memcmp(c23_base+i,bg,4*n)){ZB_ADD(c41_diff);goto end;}
+    memcpy(dst,c23_dst+i,4*n);
+    ZB_ADD(c41_hits);__atomic_fetch_add(&c41_pixels,(unsigned)n,__ATOMIC_RELAXED);
+    unsigned pos=off/3328*828+off%3328/4;
+    while(n){
+        unsigned bit=pos&63,k=n<64-bit?n:64-bit;
+        uint64_t m=(~(uint64_t)0>>(64-k))<<bit;
+        c41_count+=__builtin_popcountll(m&~c41_map[pos>>6]);c41_map[pos>>6]|=m;
+        pos+=k;n-=k;
+    }
+    hit=1;
+end:
+    ZB_SET(c41_gate,0);return hit;
+}
+static void c41_finish(void){
+    ZB_SET(c41_on,0);
+    while(!zb_lock(&c41_gate)){}
+    if(c41_count==828*1792)ZB_ADD(c41_whole);
+    if(c41_check(c41_base,1)){
+        unsigned y=0;
+        for(;y<1792;y++)if(memcmp((const void *)(c41_base+3328*y),c23_dst+832*y,3312))break;
+        if(y==1792)ZB_ADD(c41_equal);
+    }else ZB_ADD(c41_changed);
+    ZB_SET(c41_gate,0);ZB_SET(c23_gate,0);
+}
+static void c41_dump(void){
+    say("manet-z41: trials=%u geometry=%u valid=%u busy=%u skipped=%u jobs=%u ok=%u mixed=%u equal=%u changed=%u hits=%u pixels=%u diff=%u whole=%u elapsed=%u\n",
+        ZB_GET(c41_try),ZB_GET(c41_geom),ZB_GET(c41_valid),ZB_GET(c41_busy),ZB_GET(c41_skip),ZB_GET(c41_jobs),ZB_GET(c41_ok),
+        ZB_GET(c41_mixed),ZB_GET(c41_equal),ZB_GET(c41_changed),ZB_GET(c41_hits),ZB_GET(c41_pixels),ZB_GET(c41_diff),ZB_GET(c41_whole),ZB_GET(c41_elapsed));
+}

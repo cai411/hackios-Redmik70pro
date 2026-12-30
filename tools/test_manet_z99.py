@@ -1,0 +1,64 @@
+"""Offline checks for z99 coverage, attribution and isolated startup."""
+from unittest import TestCase, main
+from unittest.mock import patch
+import manet_z99_session as session
+from manet_z96_pacing import gaps,bands
+from manet_z97_pacing import regions
+
+
+class PanelTest(TestCase):
+    def test_dual(self):
+        lines=['manet-z96: shifted=0 gained=0 outside=20 phase=7 hit0=3 uses0=2 px0=1242 hit1=21 uses1=3 px1=1863',
+               'manet-z97: paired=1 distinct=320 rejected=2 source=0 first0=160 end0=500 first1=480 end1=820',
+               'manet-z97p: blocked=3 peak=2700']
+        slot=dict(kind=1,n=621,w=828,h=1792,x=43690,dx=87381)
+        d=dict(samplers78={'8':dict(texture=dict(uses=5,px=3105,submitted=2))},
+               current76={'8':dict(peak=2200)},
+               focus95=dict(selection=dict(grid=27),slots=[slot,slot.copy()]))
+        self.assertEqual(regions(lines,d)['strips']['distinct'],320)
+        for a,b in [('distinct=320','distinct=321'),('peak=2700','peak=2199'),
+                    ('first1=480','first1=420'),('paired=1','paired=0')]:
+            with self.subTest(a=a),self.assertRaises(ValueError):
+                regions([s.replace(a,b) for s in lines],d)
+        d['focus95']['slots'][1]['dx']+=1
+        with self.assertRaises(ValueError):regions(lines,d)
+    def test_bands(self):
+        row='manet-z96: shifted=1 gained=203 outside=20 phase=7 hit0=3 uses0=2 px0=1242 hit1=21 uses1=3 px1=768'
+        t=dict(uses=5,px=2010,submitted=2)
+        a=dict(grid=27)
+        self.assertEqual(bands([row],t,a)['gained'],203)
+        for k in ['outside=20','uses1=3','shifted=1','hit0=3','px1=768']:
+            with self.subTest(k=k),self.assertRaises(ValueError):
+                bands([row.replace(k,k.split('=')[0]+'=0')],t,a)
+    def test_gaps(self):
+        d=gaps([0,16667,50000,83334,133334,183335])
+        self.assertEqual((d['n'],d['over33'],d['over50'],d['peak']),(5,3,1,50001))
+        with self.assertRaises(ValueError):gaps([18200,16000])
+        self.assertIsNone(gaps([1])['median'])
+    def test_wiring(self):
+        with patch.object(session,'verify'),patch.object(session.runpy,'run_path') as lookup:
+            calls=[]
+            lookup.return_value={'run_image':lambda *a,**kw:calls.append((a,kw))}
+            session.run(offline=True)
+            self.assertEqual(len(calls),1)
+            a,kw=calls[0]
+            self.assertEqual(a[0],'var53c37z99-auto')
+            self.assertIs(kw['verify_only'],True)
+            self.assertEqual(a[3],session.INPUTS/'system.apfs')
+            self.assertEqual(session.VARIANTS[a[0]]+6,236)
+        for file in ['container-run.py','var49t-liveact.py','manet_z20e_compare.py','manet_z80_review.py']:
+            source=(session.TOOLS/file).read_text(encoding='utf8')
+            compile(source,file,'exec')
+            if file=='container-run.py':
+                self.assertIn('import manet_z99_session as early24',source)
+                self.assertIn("if variant=='var53c37z99-auto':",source)
+                self.assertIn('"var53c37z99-auto"',source)
+                for line in source.splitlines():
+                    if '"var53c37z98"' in line:self.assertIn('"var53c37z99"',line)
+            else:
+                self.assertIn('z99',source)
+                for line in source.splitlines():
+                    if 'z98' in line:self.assertIn('z99',line)
+
+if __name__=='__main__':
+    main()

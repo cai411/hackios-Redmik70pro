@@ -1,0 +1,199 @@
+"""Exercise staged z32 against the z23 packet decoder under ASan/UBSan."""
+from pathlib import Path
+fixture=Path(__file__).with_name('manet-z23-integration.py')
+src=fixture.read_text()
+def edit(a,b):
+    global src
+    if src.count(a)!=1:raise ValueError(a)
+    src=src.replace(a,b)
+edit('out/z23-parts','out/z32-parts')
+edit('manet-z23-user.py','manet-z32-user.py')
+edit("old.index('static bool zb_partial(')","old.index('static bool zd_change(')")
+edit('#include "manet-z23-client.inc"','#include "manet-z23-client.inc"\n#include "manet-z24-client.inc"')
+edit('ca23_done==6','ca23_done==13')
+edit('assert(c23_sent==6);','assert(c23_sent==13);')
+edit('c23_dump();free(c23_src);free(c23_cache);','c23_dump();c24_dump();free(original);free(extra);free(c32_work.f);free(c23_cache);')
+edit('    c23_init();','    c23_init();uint32_t *original=c23_src,*extra=c24_work.f;')
+edit('void drive(void){',r"""
+static uint32_t overlay[840*2],composed[840*2];
+static void sample(uint32_t *buf,unsigned x,unsigned y,unsigned n){
+    struct { void *src;uint64_t unused,stride;uint32_t w,h,lx,ly; } info={
+        buf,0,3360,257,2,(257u<<16)-1,(2u<<16)-1
+    };
+    uint8_t sd[68]={0};void *p=&info;
+    memcpy(sd,&p,8);
+    unsigned args[]={x*65536+32768,65536,y*65536+32768};
+    memcpy(sd+52,args,sizeof(args));
+    c24_note(2,sd,n,buf+840*y+x,c26_scope());
+}
+static void frames(void){
+    fill(257,2);
+    for(unsigned i=0;i<1680;i++)overlay[i]=0x7f112233;
+    zc_group=3;c24_begin(1);assert(!c24_epoch);c24_end(1);zc_group=2;
+    c24_touch_until=stamp+16667;c24_begin(1);assert(!c24_epoch);c24_end(1);
+    stamp+=20000;
+    for(unsigned frame=0;frame<3;frame++){
+        c24_begin(1);assert(c24_epoch);
+        for(int y=1;y>=0;y--)for(unsigned x=0;x<257;x+=191){
+            unsigned n=x?66:191,i=y*840+x;
+            sample(top,x,y,n);sample(bottom,x,y,n);
+            int hit=c24_pair(top+i,bottom+i,out+i,n);
+            assert(hit==(frame>0));
+            if(!frame && y==1 && x){
+                assert(c25_priority==c24_epoch && c25_priority);
+                unsigned before=c25_deferred;
+                assert(!c23_span(top,bottom,out,123,4));
+                assert(c25_deferred==before+1);
+            }
+            if(hit){
+                assert(!memcmp(out+i,expect+i,4*n));
+                sample(overlay,x,y,n);
+                int chain=c24_pair(overlay+i,out+i,composed+i,n);
+                assert(chain==(frame==2));
+                if(chain)for(unsigned j=i;j<i+n;j++)assert(composed[j]==oracle(overlay[j],expect[j]));
+            }
+        }
+        c24_end(1);
+        if(frame<2){
+            assert(pending && !c23_collect());pending(NULL);pending=NULL;
+            assert(c23_collect() && c24_audited==frame+1);
+        }else assert(!pending);
+        stamp+=20000;
+    }
+    assert(c24_sent==2 && c24_chains==1 && c24_chain_ok==1);
+    assert(c24_first==1028 && c24_reuse==514 && c24_chain_first==514);
+    c24_begin(1);sample(top,0,0,191);sample(bottom,0,0,191);
+    top[33]^=1;assert(!c24_pair(top,bottom,out,191));top[33]^=1;
+    c24_end(1);assert(!pending);
+    stamp=16667*100;
+    assert(!c24_epoch && (c26_scope()&C26_BUCKET));
+    sample(top,0,0,257);sample(bottom,0,0,257);
+    stamp+=16667;
+    assert(!c24_pair(top,bottom,out,257) && c26_invalid==1);
+    top[5]^=1;top[845]^=1;
+    for(unsigned y=0;y<2;y++){
+        sample(top,0,y,257);sample(bottom,0,y,257);
+        zc_draw6(out+840*y,bottom+840*y,top+840*y,257);assert(fallback27==y+1);
+    }
+    assert(pending && c26_scope_jobs==1);
+    pending(NULL);pending=NULL;assert(c23_collect());
+    stamp+=16667;
+    sample(top,0,0,257);sample(bottom,0,0,257);
+    zc_draw6(out,bottom,top,257);assert(c26_hits==1 && fallback27==2);
+    for(unsigned j=0;j<257;j++)assert(out[j]==oracle(top[j],bottom[j]));
+    sample(top,0,0,257);sample(bottom,0,0,257);bottom[1]^=1;
+    assert(!c24_pair(top,bottom,out,257));bottom[1]^=1;
+    top[5]^=1;top[845]^=1;
+    stamp+=50001;
+    for(unsigned y=0;y<2;y++){
+        unsigned i=840*y;
+        sample(top,0,y,257);
+        sample(bottom,12,y,55);sample(bottom,90,y,55);
+        assert(!c24_pair(top+i,overlay+i,overlay+i,257));
+    }
+    assert(c28_single_jobs==1 && pending);
+    pending(NULL);pending=NULL;assert(c23_collect());
+    stamp+=16667;
+    sample(top,0,0,257);
+    assert(c24_pair(top,overlay,overlay,257));
+    assert(c28_single_hits==1 && c28_single_pixels==257);
+    for(unsigned i=0;i<257;i++)assert(overlay[i]==oracle(top[i],0x7f112233));
+    stamp+=50001;
+    for(int y=1;y>=0;y--){
+        unsigned i=840*y+17;
+        overlay[i+3]^=1; /* force a miss in the previously audited whole image */
+        sample(top,17,y,191);
+        assert(!c24_pair(top+i,overlay+i,composed+i,191));
+    }
+    assert(pending && c29_sent==1 && c23_pending==3);
+    pending(NULL);pending=NULL;assert(c23_collect() && c29_good==1);
+    stamp+=50001;
+    sample(top,17,1,191);
+    assert(c24_pair(top+857,overlay+857,composed+857,191));
+    for(unsigned i=857;i<1048;i++)assert(composed[i]==oracle(top[i],overlay[i]));
+    overlay[862]^=1;sample(top,17,1,191);
+    assert(!c24_pair(top+857,overlay+857,composed+857,191) && c29_used==1);
+    stamp+=50001;
+    fill(62,32);
+    struct { void *src;uint64_t unused,stride;uint32_t w,h,lx,ly; } desc={
+        top,0,3360,62,32,(62u<<16)-1,(32u<<16)-1
+    };
+    uint8_t sd[68]={0};void *ptr=&desc;memcpy(sd,&ptr,8);
+    for(unsigned pass=0;pass<2;pass++){
+        for(unsigned y=30;y;y--){
+            unsigned args[]={98304,65536,y*65536+32768},i=840*y+1;
+            memcpy(sd+52,args,sizeof(args));
+            c24_note(2,sd,60,top+i,c26_scope());
+            assert(c24_pair(top+i,bottom+i,out+i,60)==pass);
+            if(pass)assert(!memcmp(out+i,expect+i,240));
+            else if(y>1)assert(!pending);
+        }
+        if(!pass){assert(pending);pending(NULL);pending=NULL;assert(c23_collect());}
+        stamp+=50001;
+    }
+    assert(c30_jobs==1 && c30_ready==1 && c30_whole==1 && c30_pixels==1800);
+    puts("PASS full 60x30 inset coverage, reverse order, byte-checked replay");
+    puts("PASS reverse cropped rows, padding, replay and changed accumulator");
+    puts("PASS intervening samples, in-place accumulator, complete rectangle, replay");
+    puts("PASS independent bucket, expiry, audited replay, stale input");
+    puts("PASS 257x2 split rows, odd pitch, first-touch defer, stale input and three-layer replay");
+}
+void drive(void){""")
+edit('#define ioctl io',r"""
+#import "manet-z31-abi.h"
+static int mapped;
+static int io31(int fd,unsigned long k,void *p){
+    if(k!=_IOWR('H',52,struct ca31_req))return io(fd,k,p);
+    struct ca31_req *r=p;
+    if(mapped){
+        r->view[0]=(struct ca31_view){(unsigned)mapped,1,0,257,2,3360,0,0};
+        r->view[1]=r->view[2]=(struct ca31_view){9,7,1,828,1792,3328,12,5};
+        if(mapped==4)r->view[1].serial++;
+        if(mapped==5)r->view[2].writers=2;
+    }
+    return 0;
+}
+#define ioctl io31
+""")
+edit('    fill(257,2);\n    for(unsigned i=0;i<1680;i++)overlay',r"""
+    struct c24_row row={.w=257,.h=2,.stride=3360,.depth=1,.src=(uintptr_t)top};
+    mapped=2;assert(c31_bind(&row,bottom,bottom,257)==7);
+    mapped=3;assert(c31_bind(&row,bottom,bottom,257)==7 && c31_multi==1);
+    mapped=4;assert(!c31_bind(&row,bottom,bottom,257));
+    mapped=5;assert(!c31_bind(&row,bottom,bottom,257));
+    mapped=9;assert(!c31_bind(&row,bottom,bottom,257));
+    mapped=0;assert(!c31_bind(&row,bottom,bottom,257));
+    puts("PASS output binding, distinct sources, mismatched epochs, multiple writers and missing mapping");
+    fill(257,2);
+    for(unsigned i=0;i<1680;i++)overlay""")
+edit('    fault=1;assert',r"""
+    frames();
+    fill(828,1792);
+    struct ca31_req q={.n=828};
+    q.view[0]=(struct ca31_view){5,9,0,828,1792,3328,0,0};
+    q.view[1]=q.view[2]=(struct ca31_view){7,13,1,828,1792,3328,0,0};
+    for(int y=1791;y>=0;y--){
+        q.view[1].y=q.view[2].y=y;
+        q.view[0].sid=y<900?5:6;
+        assert(!c32_row(&q,top+840*y,bottom+840*y,out+840*y,2));
+        if(y)assert(!pending);
+    }
+    assert(c32_whole==1 && c32_multi && pending);
+    pending(NULL);pending=NULL;assert(c23_collect() && c32_ready==1);
+    for(unsigned y=0;y<1792;y++){
+        q.view[1].y=q.view[2].y=y;
+        assert(c32_row(&q,top+840*y,bottom+840*y,out+840*y,2));
+        assert(!memcmp(out+840*y,expect+840*y,828*4));
+    }
+    assert(c32_pixels==828*1792);
+    q.view[1].y=q.view[2].y=0;
+    top[31]^=1;assert(!c32_row(&q,top,bottom,out,2));top[31]^=1;
+    q.view[1].serial++;assert(!c32_row(&q,top,bottom,out,2));
+    puts("PASS 828x1792 target, two source IDs, reverse order, full replay, stale pixels and serial");
+    fault=1;assert""")
+render=(fixture.parent.parent/'out/z32-parts/manet-z16f-render.inc').read_text()
+entry=render[render.index('static void zc_draw6('):render.index('    if(n==256){ze_draw6')]
+assert 'mask' not in entry and 'c24_pair(' in entry
+edit('static uint32_t overlay[','static unsigned zf_reject[4],fallback27;\n'+entry+'    fallback27++;\n}\nstatic uint32_t overlay[')
+exec(compile(src,str(fixture),'exec'),dict(__file__=str(fixture)))
+

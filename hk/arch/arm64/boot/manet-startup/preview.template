@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'none'">
+<title>HackiOS Startup · manet</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#121315;color:#fafafa;font:16px/1.65 system-ui,"Microsoft YaHei",sans-serif;min-height:100dvh;display:grid;place-items:center}
+main{display:flex;align-items:center;justify-content:center;gap:clamp(32px,8vw,115px);padding:4vh 16px}
+canvas{display:block;cursor:pointer;background:black;width:min(40dvh,42vw);box-shadow:0 0 0 3px #303236,0 0 0 5px #616369,0 26px 52px #0008;border-radius:9% / 4%}
+section{max-width:350px}small{letter-spacing:1.4px;color:#b8bac0;font:13px ui-monospace,monospace}
+h1{font-size:clamp(26px,3vw,36px);letter-spacing:-1px;line-height:1.16;margin:14px 0}p{color:#babcc1;font-size:15px;margin:0 0 1.5rem}
+nav{display:grid;gap:9px;grid-template-columns:repeat(3,1fr)}
+button{background:#26282b;color:#f3f3f4;border:1px solid #414349;border-radius:13px;font:inherit;padding:10px 4px;cursor:pointer}
+button:hover{border-color:#aaa}button:focus-visible{outline:2px solid #86b6ff}button:disabled{opacity:.42;cursor:default}
+#enter{background:#fff;color:#151515}#stage{grid-column:span 2}#stage[aria-pressed=true]{color:#9ce9be}
+output{display:block;margin-top:24px;padding-top:16px;border-top:1px solid #35373a;min-height:96px;font-size:15px}
+@media(max-width:720px){main{flex-direction:column;gap:23px;padding:17px 15px}canvas{width:min(26dvh,65vw)}h1,small{display:none}section{width:92vw;text-align:center}p,output{font-size:13px;margin:0 0 10px;min-height:0}output{margin-top:12px;padding:8px}button{font-size:14px;padding:7px 3px}}
+</style>
+<main>
+<canvas width="1440" height="3200" aria-label="HackiOS 启动菜单，可点选卡片"></canvas>
+<section>
+<small>REDMI K70 PRO　 /　 RAM 1</small>
+<h1>HackiOS Startup</h1>
+<p>离线预览不会连接手机。用 ↑ ↓ 切换，按 Enter 确认，也可点选卡片。Esc 返回初始画面。</p>
+<nav>
+<button id="up">音量 ＋</button><button id="down">音量 −</button><button id="enter">电源确认</button>
+<button id="stage" aria-pressed="false">模拟 USB 传输完成</button><button id="reset">重置</button>
+</nav>
+<output aria-live="polite" id="status">正在加载本地菜单…</output>
+</section>
+</main>
+<script>
+const el=id=>document.getElementById(id), canvas=document.querySelector('canvas');
+const ctx=canvas.getContext('2d',{alpha:false}), choices=['iOS 27.2','Android','Fastboot Diagnostics'];
+const labels=['','模拟交接给 XNU，原生界面将由内核接管。','模拟正常重启，保留现有 Android 启动槽。','模拟进入 xnuloader，等待 USB 命令和日志请求。','','内核和 APFS 已模拟就绪，选中 iOS 后按电源键确认。','已清除模拟传输状态。','等待 USB 传输。先点“模拟 USB 传输完成”，再确认 iOS。'];
+let api,buf,ended=false,ready=false;
+function draw(result){
+ for(let i=3;i<buf.length;i+=4)buf[i]=255;
+ ctx.putImageData(new ImageData(buf,1440,3200),0,0);
+ el('status').textContent=labels[result]||'已选 '+choices[api.preview_selection()]+(api.preview_selection()===0&&!ready?'。iOS 需要从电脑传入 XNU 和 APFS。':'');
+ for(const id of ['up','down','enter','stage']) el(id).disabled=ended;
+ el('stage').textContent=ready?'清除模拟传输状态':'模拟 USB 传输完成';
+ el('stage').setAttribute('aria-pressed',String(ready));
+}
+function reset(){
+ if(!api)return;
+ const address=api.preview_open();
+ buf=new Uint8ClampedArray(api.memory.buffer,address,1440*3200*4);
+ ended=ready=false; draw(0);
+}
+function press(key){
+ if(!api||ended)return;
+ const result=api.preview_step(key);
+ if(result===5||result===6)ready=result===5;
+ ended=result>0&&result<4; draw(result);
+}
+for(const [id,key] of [['up',1],['down',2],['enter',3],['stage',5]]) el(id).onclick=()=>press(key);
+el('reset').onclick=reset;
+document.onkeydown=e=>{
+ if(e.repeat||e.altKey||e.ctrlKey||e.metaKey)return;
+ const key={ArrowUp:1,ArrowDown:2,Enter:3}[e.key];
+ if(e.key==='Escape')reset();else if(key){e.preventDefault();press(key)}
+};
+canvas.onclick=e=>{
+ if(!api||ended)return;
+ const r=canvas.getBoundingClientRect(),x=1440*(e.clientX-r.left)/r.width,y=3200*(e.clientY-r.top)/r.height-810;
+ if(x<52||x>1388||y<0||y>=840||y%280>=242)return;
+ press([3,2,1][(Math.floor(y/280)-api.preview_selection()+3)%3]);
+};
+WebAssembly.instantiate(Uint8Array.from(atob('WASM_DATA'),c=>c.charCodeAt(0)),{}).then(r=>{
+ api=r.instance.exports;reset();
+}).catch(()=>{el('status').textContent='浏览器未启用 WebAssembly，无法加载预览。'});
+</script></html>

@@ -1,0 +1,150 @@
+"""Build a pinned z22d payload, verify RAM2c offline, or run the four gestures once."""
+from hashlib import sha256
+from pathlib import Path
+import json
+import re
+import runpy
+import sys
+
+TOOLS = Path(__file__).resolve().parent
+ROOT = TOOLS.parent
+DIST = ROOT / 'dist'
+IMAGE = 'var53c37z22d'
+VARIANT = IMAGE + '-auto'
+RUN = VARIANT + '-startup-ram2c-container-t351'
+KERNEL = '49b0ed6934cf1c40818183446371c42bafaf960307402a676e19ab33b96c0f38'
+PAYLOAD = '2452e7a3e6cefeb97cc159048f65023169e7bc59dd8609c6b8d1121a6645f485'
+APFS = '66a3bbefebc1ff389b416acf5973a0691e1066c638d7207201ab96e400315bc5'
+
+
+def verified_digest(inputs):
+    if inputs != ROOT / 'tmp' / IMAGE or not re.fullmatch('[a-f0-9]{64}', APFS):
+        raise ValueError('Expected the pinned z22d volume')
+    log = (ROOT / 'z22d-image.log').read_text(encoding='utf-8-sig').splitlines()
+    if (not log or log[-1] != 'inventory and readback 83917 sha256 ' + APFS or
+            (inputs / 'verified.sha256').read_text().strip() != APFS):
+        raise ValueError('No matching z22d APFS inventory')
+    return APFS
+
+
+def verify_payload(path):
+    if (path != DIST / f'payload-cpu0x6-{VARIANT}.bin' or
+            not re.fullmatch('[a-f0-9]{64}', PAYLOAD) or
+            sha256(path.read_bytes()).hexdigest() != PAYLOAD):
+        raise ValueError('Unexpected z22d kernel payload')
+
+
+def checked_runner():
+    from manet_z20a5_session import SERIAL
+    runner = runpy.run_path(str(TOOLS / 'container-run.py'))
+    if (runner['SERIAL'] != SERIAL or
+            runner['input_version'](VARIANT, startup='fv896') != IMAGE or
+            runner['PROFILES'][VARIANT] != runner['PROFILES']['var53c37z20f-auto'] or
+            runner['PROFILES'][VARIANT][0] != 345):
+        raise ValueError('Unexpected z22d target, image or four-gesture profile')
+    if not re.fullmatch('[a-f0-9]{64}', KERNEL):
+        raise ValueError('Pin the z22d kernel before building its payload')
+    data = (DIST / 'xnu27-var53c37z22' / 'mach.development.bcm2837').read_bytes()
+    if sha256(data).hexdigest() != KERNEL:
+        raise ValueError('Unexpected z22d kernel')
+    for marker in (b'manet-c30: CA22 k ', b'manet-c30: D31 ', b'manet-c30: D32 records='):
+        if marker not in data:
+            raise ValueError('Missing z22d marker ' + repr(marker))
+    return runner
+
+
+def build_payload():
+    # This step can run while the APFS is being built. The runner verifies
+    # board hashes, CPU count, A750 deadline and embedded kernel contents.
+    path = checked_runner()['build'](VARIANT)
+    if not PAYLOAD.startswith('PENDING_'):
+        verify_payload(path)
+
+
+def artifacts():
+    runner = checked_runner()
+    verified_digest(ROOT / 'tmp' / IMAGE)
+    payload = DIST / f'payload-cpu0x6-{VARIANT}.bin'
+    verify_payload(payload)
+    return runner, payload
+
+
+def offline():
+    runner, payload = artifacts()
+    runner['run'](VARIANT, payload, '', startup='fv896', verify_only=True)
+
+
+def capture(raw, summary):
+    from manet_var53c37z20e_log import check
+    from manet_z20a5_session import note
+    data = raw.read_bytes()
+    result = check(data)
+    result.update(image_sha256=APFS, payload_sha256=PAYLOAD, kernel_sha256=KERNEL,
+                  raw_sha256=sha256(data).hexdigest())
+    with summary.open('x') as stream:
+        json.dump(result, stream, indent=2)
+    desktop = result['desktop_z20e']
+    note(str(desktop['retained']))
+    note(str(result['cadence_z20a9'].get('phases')))
+    return result
+
+
+def check_attempt():
+    claim = ROOT / 'z22d-ram-started.txt'
+    if any(path.exists() for path in (
+            claim, ROOT / 'z22d-cancel-test', DIST / f'xnu-{RUN}.log',
+            DIST / f'{RUN}.json', DIST / f'{RUN}.out')):
+        raise FileExistsError('z22d already attempted or cancelled')
+    return claim
+
+
+def claim_boot(payload):
+    # The runner calls this after APFS, Startup, device and slot preflight.
+    # A failed preflight must not consume the one allowed RAM boot.
+    verify_payload(payload)
+    digest = verified_digest(ROOT / 'tmp' / IMAGE)
+    with check_attempt().open('x') as stream:
+        stream.write(digest + '\n')
+
+
+def once():
+    from manet_launcher import session_lock
+    from manet_z20a5_session import note
+    raw = DIST / f'xnu-{RUN}.log'
+    summary = DIST / f'{RUN}.json'
+    with session_lock(DIST / 'launcher'):
+        check_attempt()
+        runner, payload = artifacts()
+        note('z22d kernel, payload and inventory matched. Verifying RAM2c before boot')
+        # The runner validates the complete image, USB identity and Android
+        # state and checks recovery on _a. Keep its original error on failure.
+        try:
+            runner['run'](VARIANT, payload, '', startup='fv896', allow_awake=True)
+        except Exception:
+            if raw.is_file() and raw.stat().st_size:
+                try:
+                    capture(raw, summary)
+                except Exception as error:
+                    note('Incomplete z22d capture ' + str(error))
+            raise
+        note('Android recovery verified on _a')
+        if not raw.is_file() or not raw.stat().st_size:
+            raise RuntimeError('Missing z22d capture')
+        result = capture(raw, summary)
+        desktop = result['desktop_z20e']
+        if not desktop['all_logged'] or desktop['invalid'] or desktop['bad'] or desktop['failures']:
+            raise RuntimeError('Inspect desktop capture')
+        if not result['returned_z19'] or not result['verified_z20a7']:
+            raise RuntimeError('Inspect independent Metal readback')
+        note('Desktop logging and independent Metal checks passed. Assess CA22 separately.')
+
+
+if __name__ == '__main__':
+    if sys.argv[1:] == ['--build-payload']:
+        build_payload()
+    elif sys.argv[1:] == ['--verify-only']:
+        offline()
+    elif sys.argv[1:] == ['--once']:
+        once()
+    else:
+        raise SystemExit('select --build-payload, --verify-only or --once')

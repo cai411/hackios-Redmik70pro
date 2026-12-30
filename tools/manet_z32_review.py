@@ -1,0 +1,55 @@
+"""Read the one retained transcript. Never count snapshots as panel frames."""
+from pathlib import Path
+import json,re
+from manet_z20e_compare import inspect,DIST,primary,live_transcript
+
+def counters(text,key):
+    lines=re.findall(re.escape(key)+r'([a-zA-Z0-9_]+=+[0-9]+(?: [a-zA-Z0-9_]+=[0-9]+)*)',text)
+    if len(lines)!=1:return None
+    return {k:int(v) for k,v in re.findall(r'([a-zA-Z0-9_]+)=(\d+)',lines[0])}
+
+def verify_target(stats):
+    # Keep the original swap-boundary verdict intact. A driver write
+    # interval does not establish a CA frame or a multi-plane swap.
+    q=stats['lookups']
+    k,u,t,img,clip=(stats[key] for key in ('submitted','sent','begins','image_calls','seen'))
+    if not all((q,k,u,t,img,clip)):
+        return {'verified':False,'reason':'missing counters'}
+    if img['image_jobs'] or clip['sent'] or img['packed_rows']%128:
+        return {'verified':False,'reason':'unattributed jobs'}
+    packed=img['packed_rows']//128
+    checks={
+        'kernel': k['submitted']==k['done']==u['sent']==u['ok']==u['audit']
+                  and not (k['timeout'] or u['bad'] or u['failed']),
+        'counts': packed+t['audited']+q['ready']==u['sent']
+                  and q['whole']<=q['ready']==q['jobs'] and t['sent']==t['audited'],
+        'target': q['multi']<=q['direct']<=q['bound']<=q['lookups'] and
+                  q['hits']<=q['bound'] and q['hits']<=q['pixels']<=828*q['hits']
+                  and (not q['hits'] or q['ready']>0),
+    }
+    area=u['pixels']-packed*32768-t['pixels']
+    checks['area']=k['pixels']==u['pixels'] and (
+        q['whole']*828*1792+(q['ready']-q['whole'])*1024<=area<=q['ready']*828*1792)
+    return dict(verified=all(checks.values()),checks=checks,packed=packed,target_pixels=area)
+
+def review(ver):
+    path=DIST/f'xnu-var53c37{ver}-auto-startup-ram2c-container-t301.log'
+    data=inspect(path)
+    text=primary(live_transcript(path.read_bytes().decode('utf8','replace'))[0])
+    stats={}
+    for prefix,key in [('manet-z32: ','lookups'),('manet-z31: ','query'),('manet-z31: ','sid'),('manet-c30: CA23 k ','submitted'),('manet-z30: ','rows'),('manet-z29clip: ','seen'),('manet-z28: ','fg'),('manet-z28: ','anchored'),('manet-z26: ','begin'),('manet-z26: ','blends'),('manet-z26: bucket ','samples'),
+                       ('manet-ca24: ','begins'),('manet-ca23: ','sent'),('manet-ca23: ','image_calls')]:
+        entries=[line for line in text.splitlines() if prefix+key+'=' in line]
+        stats[key]=counters(entries[0],prefix) if len(entries)==1 else None
+    data['capture']=stats
+    if ver=='z32':
+        data['target_accounting']=verify_target(stats)
+    down=data.get('timing',{}).get('phases',{}).get(8,{})
+    if not down:down=data.get('timing',{}).get('phases',{}).get('8',{})
+    print(ver,data['errors'],data.get('snapshot'),data.get('retired'),down)
+    print(stats)
+    return data
+
+if __name__=='__main__':
+    results={v:review(v) for v in ('z25','z26','z27r','z28','z29','z30','z31','z32')}
+    (DIST/'z32-comparison.json').write_text(json.dumps(results,indent=2),encoding='utf8')

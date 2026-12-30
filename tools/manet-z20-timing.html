@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Manet · 桌面逐帧时序</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6f8;color:#192a40;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1190px;margin:auto;padding:32px 24px 52px}
+header{display:flex;gap:16px;align-items:baseline;flex-wrap:wrap}
+header b{color:#086b59;letter-spacing:.1em}
+h1{font-size:clamp(22px,4vw,32px);margin:0}
+h2{display:flex;gap:14px;align-items:baseline;font:700 22px system-ui;margin:0}
+h2 span,small,p,summary{font-size:14px;font-weight:400;color:#465a6b}
+p{margin:6px 0 15px}
+nav,.key{display:flex;flex-wrap:wrap;gap:7px}
+button{font:inherit;cursor:pointer;padding:5px 13px;border-radius:7px;border:1px solid #cbd5de;background:#fff;color:#25405a}
+button[aria-pressed=true]{background:#183550;color:white;border-color:#183550}
+button:hover{border-color:#086b59}
+button:focus-visible,svg:focus-visible{outline:3px solid #1979ce;outline-offset:2px}
+.key{gap:8px 22px;margin:18px 0 12px;font-size:13px}
+.key i{display:inline-block;width:11px;height:11px;margin-right:6px;border-radius:3px}
+section{background:white;border-radius:12px;border:1px solid #dae1e8;padding:18px 23px;margin-bottom:16px}
+.metrics{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:12px;margin:16px 0 4px}
+.metrics span{font-size:13px;color:#53667b}
+.metrics b{display:block;font-size:24px;line-height:1.4;color:#183550}
+.metrics span:first-child b{color:#086b59}
+.chart{overflow-x:auto;padding:6px 3px}
+svg{display:block;min-width:710px;width:100%;background:white;cursor:crosshair;touch-action:pan-y}
+svg text{fill:#43576a;font-size:12px;font-family:system-ui,"Microsoft YaHei",sans-serif}
+output{display:block;border-left:3px solid #147966;padding:8px 12px;background:#f2f8f8;font:14px/1.7 system-ui}
+section small{display:block;margin-top:8px;font-size:12px}
+footer{padding:5px 0;color:#45576b;font-size:13px}
+details{margin-top:10px;overflow-wrap:anywhere}
+summary{cursor:pointer}
+@media(max-width:600px){main{padding:16px 10px}section{padding:13px}button{padding:4px 9px}.metrics{grid-template-columns:1fr 1fr}.metrics b{font-size:21px}}
+</style>
+<main>
+<header><b>MANET / A750</b><h1>桌面提交与 GPU 写入</h1></header>
+<p>同一套自动手势，按驱动完成时刻排列。切换阶段后，各版本共用纵轴刻度。点击图中的一帧，或聚焦图表后用左右方向键查看明细。</p>
+<nav id="tabs" aria-label="手势阶段"></nav>
+<div class="key">
+<span><i style="background:#597ca4"></i>SwapBegin 前等待</span>
+<span><i style="background:#e69b45"></i>区间内绘制</span>
+<span><i style="background:#128372"></i>提交后到完成</span>
+<span><i style="background:#7a528e"></i>重复画面标记</span>
+<span>红虚线为 16.67 毫秒</span>
+</div>
+<div id="charts"></div>
+<footer>横轴为该阶段经过的时间，纵轴为相邻两次驱动完成之间的毫秒数。紫色底标表示比较后跳过写入。最长写入间隔取选中范围内相邻两次已核实的 GPU 更新，可能包含静止画面。初次更新前与末次更新后的时间不计入这项指标。
+<br>GPU 用时已包含在提交后用时里。记录只覆盖本次实验的自动手势。面板内存经过抽查，实际屏幕刷新率未知。所有数据均保存在本文件中。
+<details><summary>原始日志 SHA-256</summary><div id="sources"></div></details></footer>
+</main>
+<script>
+'use strict';
+const data=/*TRACE_DATA*/;
+const versions=Object.keys(data.tests);
+const phaseNames=['全部',...data.names];
+const tabs=document.getElementById('tabs'),charts=document.getElementById('charts');
+const colors=['#597ca4','#e69b45','#128372'];
+const ms=n=>n==null?'—':(n/1000).toFixed(2);
+const text=(x,y,t,anchor='middle')=>'<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'">'+t+'</text>';
+function draw(group){
+  Array.from(tabs.children).forEach((b,i)=>b.setAttribute('aria-pressed',String(group===i)));
+  charts.replaceChildren();
+  const selected=versions.map(v=>{
+    const d=data.tests[v];
+    return {v,rows:d.rows.filter(r=>!group||r.phase===group+1),info:group?d.phases[group+1]:d.summary};
+  });
+  const high=Math.max(40,...selected.flatMap(x=>x.rows.map(r=>r.dt/1000)));
+  const tick=high<=50?10:high<=150?25:50, max=Math.ceil(high/tick)*tick;
+  const x0=48,x1=1076,base=210,top=30,y=t=>base-t/1000/max*(base-top);
+  for(const {v,rows,info} of selected){
+    const card=document.createElement('section');
+    const label=({z20g:'请求 NativeMetal 提前唤醒 · 60 Hz',z20f:'基准调度 · 六核',z21:'双层行混合 · 六核',z21a:'三层行混合实验 · 六核',z21b:'分线程计数与下滑采样 · 六核',z22:'整张纹理投影 · 六核',z22a:'局部纹理投影 · 六核',z22b:'首行采样相位修正 · 六核',z22c:'异步预取纹理 · 六核',z22d:'异步预取与采样精度校验 · 六核',z23:'双层混合实验 · 六核',z24p:'提前准备 GPU · 六核',z24d:'提前回传诊断 · 六核',z24:'纹理覆盖与触摸调度实验 · 六核'})[v]||'其他配置';
+    const test=data.tests[v],calls=(test.calls||[]).filter(e=>!group||e.phase===group+1);
+    const metrics=[
+      ['GPU 写入 / 秒',(info.confirmed*1e6/info.duration_us).toFixed(2)],
+      ['提交 / 秒',(rows.length*1e6/info.duration_us).toFixed(2)],
+      ['重复 / 总提交',(rows.length-info.confirmed)+' / '+rows.length],
+      ['写入间隔 P95 · ms',ms(info.p95_us)],
+      ['最长写入间隔 · ms',ms(info.peak_us)],
+      ['超过 50 ms 的提交',rows.filter(r=>r.dt>50000).length],
+      ['等待至少 80 ms',info.before_begin_over80]
+    ];
+    card.innerHTML='<h2>'+v+'<span>'+label+'</span></h2><div class="metrics">'+metrics.map(m=>'<span>'+m[0]+'<b>'+m[1]+'</b></span>').join('')+'</div>';
+    if(test.diagnostic)card.insertAdjacentHTML('beforeend','<p style="color:#a33319"><b>仅供卡顿诊断</b>　缺少末次完成与安全退出回执，整轮校验未通过。这里仅按连续逐帧记录统计。</p>');
+    const multi=rows.filter(r=>r.fence&&r.layers>1).length;
+    const description=['收到多个表面的 GPU 更新 '+multi+' 次'];
+    if(info.held){
+      const h=info.held;
+      description.push('按下至松开 '+ms(h.elapsed_us)+' ms 内完成 '+h.updates+' 次 GPU 写入，每秒 '+h.rate.toFixed(2)+' 次，最长空档 '+ms(h.peak_gap_us)+' ms（含两端）');
+      const part=h.breakdown_us;
+      if(part){
+        const share=v=>(100*v/h.elapsed_us).toFixed(1)+'%';
+        description.push('按住期间，开始绘制前等待 '+share(part.idle)+'，绘制到提交 '+share(part.render)+'，提交后 '+share(part.after));
+      }
+    }
+    const event=group && test.input && test.input[group+1];
+    if(event){
+      description.push('输入派发 '+ms(event.hid_us)+' ms，按下后才开始绘制的首次有效写入距按下 '+ms(event.first_us)+' ms');
+      if(event.link)description.push('派发后 '+ms(event.notify_us)+' ms 收到主线程请求，再过 '+ms(event.tick_us)+' ms 记录首次显示回调。回调与写入单独计时');
+    }
+    if(test.mix&&(!group||group===7||group===8)){
+      const chosen=group?[test.mix[group-6]]:test.mix;
+      const total=k=>chosen.reduce((n,s)=>n+s[k],0).toLocaleString('zh-CN');
+      description.push('整层写回 '+total('full')+' 次，共 '+total('direct')+' 像素。独立片段首次采用 '+total('first')+' 像素，复用 '+total('reuse')+' 像素');
+    }
+    if(test.stripes&&(!group||group===7||group===8)){
+      const chosen=group?[test.stripes[group-6]]:test.stripes;
+      const sum=k=>chosen.reduce((a,q)=>a+q[k],0);
+      const count=v=>v.toLocaleString('zh-CN');
+      if(sum('px')){
+        const ratio=(100*sum('fpx')/sum('px')).toFixed(3);
+        description.push('CA 宽行投影中首次采用 GPU 采样 '+count(sum('fpx'))+' / '+count(sum('px'))+' 像素（'+ratio+'%），复用 '+count(sum('rpx'))+'，CPU 补边 '+count(sum('cpu_edge_px'))+'。按 CA 触摸事件分段，仅代表该入口');
+      }
+    }
+    if(test.receipt)description.push('内核结束行缺失，末次写入按 NativeMetal 完成回执复核');
+    if(test.ca_ok===false)description.push('CoreAnimation 记录未通过完整性检查，未统计行混合');
+    if(test.ca_ok){
+      description.push('CoreAnimation 同步采用 '+calls.length+' 行，其中三层 '+calls.filter(e=>e.layer_count===3).length+' 行');
+      description.push('同步调用累计 '+ms(calls.reduce((n,e)=>n+e.us,0))+' ms');
+    }
+    card.insertAdjacentHTML('beforeend','<small>'+description.join('　·　')+'</small>');
+    const t0=rows[0].end-rows[0].dt,duration=rows[rows.length-1].end-t0;
+    const x=t=>x0+(x1-x0)*(t-t0)/duration;
+    const edges=rows.map(r=>x(r.end));
+    let g=text(x0-10,16,'ms','end');
+    for(let i=0;i<=max;i+=tick){
+      const yy=y(i*1000);
+      g+='<path d="M'+x0+' '+yy+' H'+x1+'" stroke="#dde5ed"/>'+text(x0-9,yy+4,i,'end');
+    }
+    let start=x0;
+    rows.forEach((r,i)=>{
+      let sum=0,w=edges[i]-start;
+      [r.idle,r.render,r.after].forEach((val,k)=>{
+        const bottom=y(sum);
+        sum+=val;
+        if(val>0) g+='<rect x="'+start+'" y="'+y(sum)+'" width="'+Math.max(.25,w-Math.min(1,w*.18))+'" height="'+(bottom-y(sum))+'" fill="'+colors[k]+'"/>';
+      });
+      if(!r.fence)g+='<rect x="'+start+'" y="213" height="5" width="'+Math.max(.5,w-.3)+'" fill="#7a528e"/>';
+      start=edges[i];
+    });
+    const budget=y(1e6/60);
+    g+='<path d="M'+x0+' '+budget+' H'+x1+'" stroke="#ac2737" stroke-width="1.6" stroke-dasharray="5 4"/>';
+    let first=0;
+    rows.forEach((r,i)=>{
+      if(i===rows.length-1||r.phase!==rows[i+1].phase){
+        const left=first?edges[first-1]:x0;
+        g+='<path d="M'+left+' 23 V218" stroke="#687d91" stroke-opacity=".55"/>';
+        g+=text((left+edges[i])/2,16,data.names[r.phase-2]);
+        first=i+1;
+      }
+    });
+    for(let i=0;i<=8;i++)g+=text(x0+(x1-x0)*i/8,236,(duration*i/8e6).toFixed(2)+' s');
+    g+='<path class="cursor" d="M0 26 V219" stroke="#14293d" stroke-width="2"/>';
+    card.insertAdjacentHTML('beforeend','<div class="chart"><svg viewBox="0 0 1110 246" tabindex="0" role="img" aria-label="'+v+' '+phaseNames[group]+'逐帧耗时">'+g+'</svg></div><output></output><small>默认选中最长提交间隔。GPU 写入每秒包含整屏和局部更新，无法用来确认实际显示帧率。</small>');
+    const svg=card.querySelector('svg'),cursor=svg.querySelector('.cursor'),out=card.querySelector('output');
+    let idx=-1;
+    function select(i){
+      i=Math.max(0,Math.min(rows.length-1,i));
+      if(i===idx)return;
+      idx=i;
+      const r=rows[i];
+      const overlap=calls.filter(e=>e.frame===r.frame);
+      cursor.setAttribute('transform','translate('+((edges[i]+(i?edges[i-1]:x0))/2)+',0)');
+      out.textContent=data.names[r.phase-2]+' · 第 '+r.frame+' 帧 · '+((r.end-t0)/1e6).toFixed(3)+' s　总计 '+ms(r.dt)+' ms　开始前 '+ms(r.idle)+'　绘制 '+ms(r.render)+'　提交后 '+ms(r.after)+'　'+(r.fence?'GPU '+ms(r.gpu)+' ms　完成信号 '+r.fence+'　写入 '+r.pixels.toLocaleString('zh-CN')+' 像素':'重复画面，已跳过写入');
+      if(r.fence)out.textContent+='　送屏表面 '+r.layers+' 张';
+      if(overlap.length)out.textContent+='　同时段 CA 回写 '+overlap.length+' 行（仅时间重合）';
+    }
+    const point=e=>{
+      const b=svg.getBoundingClientRect(),pos=(e.clientX-b.left)/b.width*1110;
+      const i=edges.findIndex(t=>t>=pos);
+      select(i<0?edges.length-1:i);
+    };
+    svg.addEventListener('pointerdown',point);
+    svg.addEventListener('pointermove',e=>{if(e.pointerType==='mouse')point(e)});
+    svg.addEventListener('keydown',e=>{
+      if(e.key==='ArrowLeft'||e.key==='ArrowRight'){
+        e.preventDefault();select(idx+(e.key==='ArrowRight'?1:-1));
+      }
+    });
+    select(rows.reduce((m,r,i)=>r.dt>rows[m].dt?i:m,0));
+    charts.appendChild(card);
+  }
+}
+phaseNames.forEach((s,i)=>{
+  const b=document.createElement('button');b.type='button';b.textContent=s;
+  b.addEventListener('click',()=>draw(i));tabs.appendChild(b);
+});
+for(const v of versions){
+  const b=document.createElement('div');b.textContent=v+'　'+data.tests[v].sha256;
+  document.getElementById('sources').appendChild(b);
+}
+draw(0);
+</script>
+</html>
